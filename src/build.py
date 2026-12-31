@@ -2582,13 +2582,13 @@ def main():
     fb.setupHorizontalMetrics(metricsH)
     fb.setupHorizontalHeader(ascent=1050, descent=-550)
     fb.setupNameTable({"familyName": family, "styleName": "Regular", "psName": ps, "fullName": family,
-                       "uniqueFontIdentifier": f"{family} 2.1", "version": "Version 2.100",
+                       "uniqueFontIdentifier": f"{family} 2.2", "version": "Version 2.200",
                        "licenseDescription": "Outlines from New Computer Modern and Latin Modern. This font is released under the GUST Font License.",
                        "licenseInfoURL": "https://tug.org/fonts/licenses/GUST-FONT-LICENSE.txt",
                        "vendorURL": "https://github.com/theblazehen/texfont"})
     fb.setupOS2(sTypoAscender=1050, sTypoDescender=-550, sTypoLineGap=0, usWinAscent=1050, usWinDescent=550,
                 fsSelection=0xC0, fsType=0, version=4, **({"sxHeight": 444, "sCapHeight": 694} if SANS else {"sxHeight": 431, "sCapHeight": 683}))
-    fb.font["head"].fontRevision = 2.1
+    fb.font["head"].fontRevision = 2.2
     # Without these, Windows takes the font for one without Latin letters, and Word uses Courier New.
     fb.font["OS/2"].recalcCodePageRanges(fb.font)
     fb.setupPost()
