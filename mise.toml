@@ -14,7 +14,7 @@ run = "mkdir -p dist && uv run src/build.py"
 [tasks.test]
 description = "Layout, typing and macro tests"
 depends = ["build"]
-run = ["uv run tests/test_font.py", "uv run tests/test_macros.py 1 400"]
+run = ["uv run tests/test_font.py", "uv run tests/test_macros.py 1 400", "node tests/test_chem.js"]
 
 [tasks.test-shapers]
 description = "The same lines through four HarfBuzz versions and HarfRust"

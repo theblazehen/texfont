@@ -26,7 +26,7 @@ hexes = lambda s: [f"{ord(c):X}" for c in s]
 COMMON = ["o", "c", *hexes("\\etaionrshldmcfpubgvyxwkjqz "), "p", *hexes("123|,()_^RBCDEAMSLTPN0")]
 
 
-def install(e, chars, others, t, phases=10, name=14, body=96, nargs=4, arg=48, depth=12):
+def install(e, chars, others, t, phases=10, name=14, body=96, nargs=4, arg=48, depth=12, before_restore=None):
     """chars: code points macros can contain; others: code points that only pass
     by. t(cp) is the glyph of a code point. body and arg must be even,
     body at least 4 and arg at least 2."""
@@ -268,11 +268,14 @@ def install(e, chars, others, t, phases=10, name=14, body=96, nargs=4, arg=48, d
     ctx([([], {Kw["d"][w]: Kw["h"][w] for w in kws}, [BCh])], see=Kall | {BC})
     head = {hs1: sp, hs2: sp, hbo: m["o"], hbc: m["c"], hq: lbr, hqc: rbr, hh: hash_, NB: bs, BO: m["o"], BC: m["c"], **{nd[j]: m[f"3{j}"] for j in N}, **{b[x]: m[x] for x in XS}}
     scan([([kst("h") | {zh}], {x: zh for x in [*(set(head) - {BC}), nend, *allm]}, []), ([BCh], {sp: zx}, [])], base=True)
+    back = {m[x]: g_ for x, g_ in X.items()} | {y: t(int(x, 16)) for x, y in Y.items()} | {m["o"]: t(0x7B), m["c"]: t(0x7D), zh: zn, zx: zn, m["p"]: zn}
+    robust = {Kw[f][w] for f in "hd" for w in kws if w.startswith("DeclareRobustCommand")}
+    result = before_restore(e, m, allm, zh, zx, back, robust) if before_restore else None
     e.simple({**head, nend: zn, BCh: m["c"], **{x: zh for x in kst("h")}}, "macros")
     scan([([zh], {m["c"]: zh}, [])], base=True)
-    back = {m[x]: g_ for x, g_ in X.items()} | {y: t(int(x, 16)) for x, y in Y.items()} | {m["o"]: t(0x7B), m["c"]: t(0x7D), zh: zn, zx: zn, m["p"]: zn}
     e.simple({**back, **restore, **{Kw[f][w]: lit("\\" + w) for f in "tvd" for w in kws}}, "macros")
     for _ in range(2):
         e.liga({(zn,) * n: zn for n in range(2, 33)}, "macros")
     e.liga({(zn, x): x for x in {*back.values()} - {zn}}, "macros")
     e.simple({zn: "nul"}, "macros")
+    return result

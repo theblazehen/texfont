@@ -11,6 +11,11 @@ EDITS = [  # (typed text, keys pressed afterwards)
     (r"Two: $a_1$ and $\sum_{i}^n x$ here", ["Home"] + ["ArrowRight"] * 5 + ["Delete"]),
     (r"Two: a_1$ and $\sum_{i}^n x$ here", ["Home"] + ["ArrowRight"] * 5 + ["$"]),
     (r"$$\int_0^1 f(x)\,dx = \left(\frac{1}{2}\right)^n$$", ["ArrowLeft"] * 4 + ["Backspace", "k"]),
+    (r"With $\ce{2H2 + O2 -> 2 H2O}$", ["Backspace"]),
+    (r"$\ce{H$, $\ce{H_{2}O}$", ["Backspace", "$"]),
+    (r"$\ce{A ->[\Delta][\text{low  heat}] B}$", ["Backspace", "$"]),
+    (r"$\ce{H$ $\alpha$", ["Backspace", "$"]),
+    (r"$$\ce{1/2 O2 ->[v][^] H2O}$$", ["Backspace", "$"]),
     (r"plain first, \textbf{bold}, then $\alpha", ["$"]),
 ]
 with sync_playwright() as p:
@@ -26,9 +31,13 @@ with sync_playwright() as p:
         steps = [("type", c) for c in text] + [("press", k) for k in keys]
         for i, (how, k) in enumerate(steps):
             pg.keyboard.type(k) if how == "type" else pg.keyboard.press(k)
-            if i % 7 and i < len(steps) - 1:
+            # Check both sides of the chemistry transition even when
+            # the last dollar falls between regular screenshot samples.
+            edge = r"\ce" in text and i in (len(text) - 1, len(text))
+            if i % 7 and i < len(steps) - 1 and not edge:
                 continue
-            live = box.screenshot(path=f"dist/shots/edit{n}.png")
+            suffix = f"-{i}" if edge else ""
+            live = box.screenshot(path=f"dist/shots/edit{n}{suffix}.png")
             v, pos = pg.input_value("#t"), pg.evaluate("document.getElementById('t').selectionStart")
             pg.evaluate("""v => { const t = document.getElementById('t'), c = t.cloneNode(); c.id = 'u'; c.value = v; t.after(c); t.style.display = 'none' }""", v)
             fresh = pg.locator("#u").screenshot()

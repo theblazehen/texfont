@@ -536,7 +536,7 @@ class Engine:
         return spec_ctx2(cov_gids, back_cd, in_cd, ahead_cd, csets)
 
     def _compile_replace(self, items, single, ids):
-        step = 20000 if single else 3000
+        step = 20000 if single else 3100
         out = []
         gitems = sorted(((ids[k], ids[v] if single else tuple(ids[x] for x in v)) for k, v in items), key=lambda x: x[0])
         for i in range(0, max(1, len(gitems)), step):
@@ -749,24 +749,27 @@ class Engine:
                 if not cur_items:
                     return
                 arena_base = blob_start + len(blob_buf)
-                # all headers, then all their children
-                child_rel = {}
-                pool_bytes = bytearray()
-                for cb in cur_pool:
-                    child_rel[cb] = cur_hdr_sum + len(pool_bytes)
-                    pool_bytes.extend(cb)
-                hdr_bytes = bytearray()
-                hpos = 0
-                for k, (et, hlen, children, build_hdr) in cur_items:
-                    arena_offs[k] = arena_base + hpos
-                    offs = [0 if cb is None else (child_rel[cb] - hpos) for cb in children]
+                # Keep offsets local: store a child immediately after the
+                # last header using it. Building backwards lets us share
+                # children and still know all offsets when writing a header.
+                offsets = {None: 0}
+                parts = []
+                pos = cur_hdr_sum + cur_pool_sum
+                for k, (et, hlen, children, build_hdr) in reversed(cur_items):
+                    for cb in reversed(dict.fromkeys(children)):
+                        if cb not in offsets:
+                            pos -= len(cb)
+                            offsets[cb] = pos
+                            parts.append(cb)
+                    pos -= hlen
+                    arena_offs[k] = arena_base + pos
+                    offs = [0 if cb is None else offsets[cb] - pos for cb in children]
                     assert all(0 <= o < 65536 for o in offs), f"Arena offset overflow: max={max(offs)}"
-                    hb = build_hdr(offs)
-                    assert len(hb) == hlen
-                    hdr_bytes.extend(hb)
-                    hpos += hlen
-                blob_buf.extend(hdr_bytes)
-                blob_buf.extend(pool_bytes)
+                    header = build_hdr(offs)
+                    assert len(header) == hlen
+                    parts.append(header)
+                assert pos == 0
+                blob_buf.extend(b"".join(reversed(parts)))
                 cur_items, cur_hdr_sum, cur_pool, cur_pool_sum = [], 0, {}, 0
 
             for k, val in items:

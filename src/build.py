@@ -23,6 +23,7 @@ import uharfbuzz as hb
 
 import symbols as S
 import macros
+import chem
 from engine import FLAGS, Engine, layout_table
 
 UNIT = 10  # horizontal resolution, font units
@@ -646,11 +647,14 @@ for a, comb in S.COMBINING.items():
                 accented[(BSL, t(a), *tail)] = accented[(LB, BSL, t(a), *tail, RB)] = t(x)
 # \\newcommand and friends: everything below only sees the expanded text
 assert not any(g[0] == "z" for g in e.kind)
-macros.install(e, TEXT, [cp for cp in cmap if cp not in TEXT], tname)
+ce_bad = macros.install(e, TEXT, [cp for cp in cmap if cp not in TEXT], tname, before_restore=chem.guard)
 
 e.liga(accented, "accents")
-e.liga({(BSL, t(c)): C(c) for c in PUNCT}, "escapes")
-e.ctx([([{BSL} | CL], {t(c): "cl_" + c for c in LET}, [])], base=True, tag="cmd letters")
+ce = chem.Quote(e, ce_bad, t, {c: C(c) for c in PUNCT}, {g: "M_" + char_tok[g] for cp, g in cmap.items() if cp > 127})
+e.liga({(BSL, t(c)): C(c) for c in PUNCT} | ce.prefixes, "escapes")
+cmd_letters = {t(c): "cl_" + c for c in LET}
+e.ctx([([{BSL} | CL], cmd_letters, []), *ce.rules], see={ce.end}, base=True, tag="cmd letters")
+ce.recover(e, {BSL} | CL, cmd_letters)
 e.liga({(BSL, *("cl_" + c for c in w)): C(w) for w in WORDS}, "commands")
 e.ctx([([], {C(w): SPELL[C(w)] for w in WORDS}, [CL])], base=True, tag="unknown commands")
 e.simple({"cl_" + c: t(c) for c in LET}, "unknown command letters")
@@ -658,12 +662,19 @@ e.simple({"cl_" + c: t(c) for c in LET}, "unknown command letters")
 # \label{..} disappears once it is closed, \cite{x} becomes [x]
 KEY = LET + string.digits + ":.,;_-+*/='&@() "
 kinds = {"gone": S.QUIET_ARG, **{b: [c for c, x in S.KEYS.items() if x == b] for b in dict.fromkeys(S.KEYS.values())}}
+# Share the scan of braced keys to cover the cost of quoting \ce above.
+# Key alphabets exclude commands, so their runs cannot overlap. Keep
+# the per-command undo steps in their original order.
+key_rules, key_args = [], []
 for n, (k, names) in enumerate(kinds.items()):
     base(f"key{n}_in", f"key{n}_out", "gone")
     key = {t(c): base(f"key{n}_" + t(c)) for c in KEY}
     inside = {f"key{n}_in"} | set(key.values())
     cmds = {C(c) for c in names}
-    e.ctx([([cmds], {LB: f"key{n}_in"}, []), ([inside], {**key, RB: f"key{n}_out"}, [])], base=True, tag="keys")
+    key_rules += [([cmds], {LB: f"key{n}_in"}, []), ([inside], {**key, RB: f"key{n}_out"}, [])]
+    key_args.append((k, key, inside, cmds))
+e.ctx(key_rules, base=True, tag="keys")
+for n, (k, key, inside, cmds) in enumerate(key_args):
     if k == "gone":
         e.reverse([({g: "gone" for g in inside}, [{f"key{n}_out", "gone"}])], base=True, tag="keys")
         # DirectWrite doesn't run reverse lookups. This does the same, and finds nothing left in HarfBuzz.
@@ -688,13 +699,21 @@ for a, m in alph_glyphs.items():  # escaped characters
     m.update({C(c): f"{a}_{ord(c):04X}" if a in STYLED else base(f"a_esc{ord(c):02X}") for c in ESC + ("{}" if a == "rm" else "")})
 for a in STYLED:
     alph_glyphs[a] |= {C(n): f"{a}_{n}" for n in LOGOS}
+# The runs start at distinct commands and contain no braces or other
+# style commands. Read the letters together, then remove the braces.
+alphabet_rules, styled_runs = [], []
 for a, m in alph_glyphs.items():
     cmds = {C(k) for k in S.TEXT_ALPHABETS} if a == "rm" else {C(k) for k, v in S.TEXT_STYLES.items() if v == a}
-    e.ctx([([cmds, LB], m, []), ([set(m.values())], m, [])], base=True, tag=f"alphabet {a}")
+    got = set(m.values())
+    alphabet_rules += [([cmds, LB], m, []), ([got], m, [])]
     if a in STYLED:
-        got = set(m.values())
-        e.ctx([([got], {RB: "nul"}, []), ([cmds | {"nul"}], {LB: "nul"}, [got]), ([], {c: "nul" for c in cmds}, [LB, got]),
-               ([], {c: "nul" for c in cmds}, ["nul", got])], base=True, tag=f"braces {a}")
+        styled_runs.append((a, cmds, got))
+e.ctx(alphabet_rules, base=True, tag="alphabets")
+for a, cmds, got in styled_runs:
+    e.ctx([([got], {RB: "nul"}, []), ([cmds | {"nul"}], {LB: "nul"}, [got]), ([], {c: "nul" for c in cmds}, [LB, got]),
+           ([], {c: "nul" for c in cmds}, ["nul", got])], base=True, tag=f"braces {a}")
+
+ce_fail, ce_tok, ce_spell = chem.install(e, t, C, ce, ALPH["rm"], alph_glyphs["rm"], cmd_tok)
 
 # \\operatorname*{argmax}, \\not=, \\sqrt[3], \\big(
 limits = {}
@@ -793,8 +812,9 @@ base("dollars")
 e.liga({(t("$"), t("$")): "dollars"}, "$$")
 # as in pandoc, "$5 and $6" is money: an opener touches what follows it, a
 # closer touches what precedes it
-e.ctx([([SPACE], {t("$"): "m_dn"}, [SPACE]), ([], {t("$"): "m_dc"}, [SPACE]), ([SPACE], {t("$"): "m_do"}, [])],
-      base=True, tag="$ direction")
+e.ctx([([SPACE], {t("$"): "m_dn"}, [SPACE]), ([], {t("$"): "m_dc"}, [SPACE]), ([SPACE], {t("$"): "m_do"}, []),
+       ([ce.raw[" "]], {t("$"): "m_do"}, [])],
+      see={ce_fail}, base=True, tag="$ direction")
 DELG = {}
 for side, cmd in (("L", "left"), ("R", "right")):
     for src, ch in DSRC:
@@ -810,6 +830,7 @@ e.simple({t("$"): "m_d", "dollars": "m_dd", C("["): "m_lb", C("]"): "m_rb", C("(
              for n, x in {**ENVS, **TOPENVS}.items() if n != "arrayl"},
           t("&"): ["mc_i", mark("AMP"), "mo_i"], C("\\"): ["mc_i", mark("CR"), "mo_i"],
           LB: "mo_g", RB: "mc_g", "ib": "mo_i", "ie": "mc_i",
+          ce_fail: ["mo_i"] * (DEPTH + 1),  # reject the math span using the ordinary overflow check
           **{"b" + r: ["mo_l", r] if r[0] == "L" else [r, "mc_l"] for r in DELG}}, "to marks")
 
 # Editors keep the shaping of text on either side of an edit when the shaper
@@ -819,6 +840,7 @@ e.simple({t("$"): "m_d", "dollars": "m_dd", C("["): "m_lb", C("]"): "m_rb", C("(
 SOLID = {g for g, k in e.kind.items() if k == 1 and g[0] != "z" and g not in outline or g[:2] in ("t_", "a_") or g.split("_")[0] in STYLED} | \
     {f"m{x}_{k}" for x in "oc" for k in "gilm"} | set(DELG) | {f"m_{r}" for r in ("d", "do", "dc", "dn", "dd", "lb", "rb", "lp", "rp", "be", "ee")} | \
     {g for g in e.kind if g[:3] in ("Bm_", "Em_")} | {"AMP", "CR"}
+SOLID.difference_update(ce.ligatures)  # as before, text ligatures only take part in the final text pass
 e.ctx([([SOLID], {g: g for g in SOLID}, [])], base=True, tag="paragraph is one unit")
 
 LV = range(1, DEPTH + 1)
@@ -929,6 +951,7 @@ SPC = {}
 for c, w in S.SPACES.items():
     SPC[mark("M_sp_" + C(c))] = w
     tok[C(c)] = "M_sp_" + C(c)
+tok.update(ce_tok)
 for g in list(SPELL):
     if g not in tok and all(x == t("|") or x in char_tok for x in SPELL[g]):
         tok[g] = ["M_s7C" if x == t("|") else "M_" + char_tok[x] for x in SPELL[g]]
@@ -941,7 +964,7 @@ e.ctx([([m, "M_sup"], {f"vo_{d}_g": [f"vo_{d}_g", f"M_prime{i}"] for d in LV}, [
 e.ctx([([], {m: "M_nul" for m in prime_runs.values()}, ["M_sup"])], see=MTOK | SV, tag="primes")
 e.ctx([([(OK if d == 0 else {f"vo_{d}_{k}" for k in "glm"}) | {f"vc_{d+1}"}], {m: ["M_sup", f"vo_{d+1}_g", f"M_prime{i}", f"vc_{d+1}"] for i, m in prime_runs.items()}, []) for d in range(DEPTH)],
       see=SV | OK | C0, tag="primes")
-e.simple({**SPELL, "cstrut": "nul", **{g: SPELL.get(src, src) for src, g in alph_glyphs["rm"].items()}, **{C(c): "nul" for c in S.QUIET}, C(","): kern(17), C("quad"): kern(100), C("qquad"): kern(200),
+e.simple({**SPELL, **ce_spell, "cstrut": "nul", **{g: SPELL.get(src, src) for src, g in alph_glyphs["rm"].items()}, **{C(c): "nul" for c in S.QUIET}, C(","): kern(17), C("quad"): kern(100), C("qquad"): kern(200),
           **{C(c): t(x) for c, x in S.LETTERS.items()}, **{C(c): lit(x) or "nul" for c, x in S.TEXT_SYMBOLS.items()}, C("TeX"): "logo_TeX", C("LaTeX"): "logo_LaTeX", C("{"): LB, C("}"): RB}, "commands outside math")
 
 RIGHT = {"M_" + n for n, c in tokens.items() if c == "c" and n not in ("s21", "s3F")} | {f"R_{k}" for k in KINDS.values() if f"R_{k}" in e.kind} | C0
@@ -1214,6 +1237,10 @@ tokens_seen = {g for g, k in e.kind.items() if k == 3 and g.startswith(("M_", "o
 e.ctx([([x], m, []) for x, m in kerns.items()], see=tokens_seen, tag="kerns")
 
 BOXY = set(BIGTOK.values())
+# Display and text style differ only on large operators. Separate those
+# inputs so both styles share the same nested substitution for the rest
+# (including the upright letters of chemical formulas), in the same pass.
+display = {"M_" + n for n in tokens if (n, 3) in metrics or n in LIMTOK}
 rs = []
 for d, s in itertools.product(LV0, STY):
     see = set()
@@ -1243,6 +1270,7 @@ for d, s in itertools.product(LV0, STY):
         m[g] = [kern(n)] + digits(d, n) + ["M_nul"]
     for c in "iorpb":
         m["M_over_" + c] = cmark(c, d, s)
+    rs.append(([see], {g: m.pop(g) for g in sorted(display)}, []))
     rs.append(([see], m, []))
 e.ctx(rs, see={x for x in e.kind if x[:2] in ("o_", "c_") and x[-1] in "0123" and x.count("_") >= 3}, tag="atoms")
 
@@ -2125,6 +2153,8 @@ for d in reversed(LV):
         done[f"QHf_{v}"], done[f"QDf_{v}"] = f"HR_{p}_{v}", f"DR_{p}_{v}"
     done.update({n: move(y) for n, y in pu.items()} | {n: move(-y) for n, y in pl.items()})
     e.ctx([([pl], {n: move(-y) for n, y in px.items()}, []), ([], {n: move(y) for n, y in px.items()}, [])], see=set(pu), tag="extra shifts")
+    if d == 1:
+        done.update({ce.names["ce_head_" + side]: [move(AXIS), "ar_" + side, move(-AXIS)] for side in "lr"})
     e.simple(done, "scripts done")
 
 e.simple({g: "nul" for g, k in e.kind.items() if k != 1}, "sweep up")

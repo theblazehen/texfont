@@ -2,6 +2,7 @@
 import random
 import re
 from shape import shape, font
+from test_chem import chemistry, random_chemistry, recovery
 
 ADV = {}
 
@@ -211,4 +212,4 @@ def speed():
 
 
 if __name__ == "__main__":
-    raise SystemExit(bool(sum([measured_width(), typing(), plain(), macros(), budget(), speed() or 0])))
+    raise SystemExit(bool(sum([measured_width(), typing(), plain(), macros(), budget(), chemistry(), random_chemistry(), recovery(), speed() or 0])))

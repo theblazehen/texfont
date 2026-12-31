@@ -25,6 +25,21 @@ const flatten = (() => {
 
   const skipSpace = (s, i) => { while (i < s.length && /\s/.test(s[i])) i++; return i; };
 
+  // A tie or a command inside \ce can change the meaning of a reaction.
+  // Leave normalization to the font, even for an unclosed argument.
+  function outsideChem(s, normalize) {
+    if (!s.includes("\\ce")) return normalize(s);
+    const re = /\\\\|\\ce\s*\{/g;
+    let out = "", start = 0;
+    for (let m; (m = re.exec(s));) {
+      if (m[0] === "\\\\") continue;
+      const end = braceEnd(s, re.lastIndex - 1);
+      out += normalize(s.slice(start, m.index)) + s.slice(m.index, end).replace(/[\t\n]/g, " ");
+      start = re.lastIndex = end;
+    }
+    return out + normalize(s.slice(start));
+  }
+
   /** The argument at i, a group or one token: [contents, end]. */
   function arg(s, i) {
     i = skipSpace(s, i);
@@ -221,6 +236,10 @@ const flatten = (() => {
     let i = 0;
     for (let m; (re.lastIndex = i, m = re.exec(s));) {
       const name = m[0].replace(/\s/g, "") || m[0], d = Object.hasOwn(defs, name) ? defs[name] : null;
+      if (!d && name === "\\ce") {
+        const j = skipSpace(s, re.lastIndex);
+        if (s[j] === "{") re.lastIndex = braceEnd(s, j);
+      }
       if (!d || depth > 30 || budget.n-- <= 0) { out.push(s.slice(i, re.lastIndex)); i = re.lastIndex; continue; }
       out.push(s.slice(i, m.index));
       let j = re.lastIndex;
@@ -311,7 +330,7 @@ const flatten = (() => {
     }
     math(m) { if (m.trim()) this.cur.push({ m: m.trim() }); }
     flush(kind = this.para || "p", extra) {
-      const text = this.render(this.cur).replace(/[ \t\n]+/g, " ").trim();
+      const text = outsideChem(this.render(this.cur), t => t.replace(/[ \t\n]+/g, " ")).trim();
       this.cur = [];
       const label = this.pending;
       if (!text) return;
@@ -340,7 +359,7 @@ const flatten = (() => {
       Object.assign(this, { cur, blocks, pending });
       return this.render(runs, inMath);
     }
-    line(s, st) { return this.inner(s, st).replace(/\s+/g, " ").trim(); }
+    line(s, st) { return outsideChem(this.inner(s, st), t => t.replace(/\s+/g, " ")).trim(); }
     /** Like walk, for text that ends up inside the current block. */
     inline(s, st) {
       const { blocks, pending, cur } = this;
@@ -477,7 +496,7 @@ const flatten = (() => {
         } else if (cmd === "mathrm" || cmd === "mathop" || cmd === "operatorname") {
           if (cmd === "operatorname" && s[i] === "*") { out.push("\\operatorname*"); i++; } else out.push("\\" + cmd);
           [a, i] = arg(s, i);
-          a = a.replace(/\\(?:rm|text|mathrm|kern|nolimits|limits)(?![A-Za-z])\s*/g, "");
+          a = outsideChem(a, t => t.replace(/\\(?:rm|text|mathrm|kern|nolimits|limits)(?![A-Za-z])\s*/g, ""));
           if (/^\{[^{}]*\}$/.test(a)) a = a.slice(1, -1);
           out.push("{", this.fix(a).replace(/^\s+|\s+$/g, ""), "}");
         } else if (cmd === "underbrace" || cmd === "overbrace") {
@@ -525,7 +544,11 @@ const flatten = (() => {
           [[a, b], i] = args(s, i, 2);
           out.push(this.fix(a.replace(/(\d)\s*[eE]\s*([+-]?\d+)/, "$1\\times10^{$2}")), "\\,", `\\text{${unit(b).replace(/%/g, "\\%")}}`);
         } else if (cmd === "si" || cmd === "unit") { [a, i] = arg(s, i); out.push(`\\text{${unit(a)}}`); }
-        else if (cmd === "ce") { [a, i] = arg(s, i); out.push(a.replace(/([A-Za-z)])(\d+)/g, "$1_{$2}").replace(/[A-Z][a-z]?/g, "\\mathrm{$&}").replace(/->/g, "\\to ").replace(/\^\{?([\d+-]+)\}?/g, "^{$1}")); }
+        else if (cmd === "ce") { // Keep the argument intact for the font, including unsupported syntax.
+          const j = skipSpace(s, i);
+          if (s[j] === "{") i = braceEnd(s, j);
+          out.push(s.slice(at, i));
+        }
         else if (cmd === "textcolor" || cmd === "colorbox") { [, i] = opt(s, i); [[, a], i] = args(s, i, 2); out.push("{", this.fix(a), "}"); }
         else if (cmd === "ensuremath" || cmd === "smash" || cmd === "mathclap" || cmd === "mathllap" || cmd === "mathrlap" || cmd === "displaystyle" && false) { [, i] = opt(s, i); [a, i] = arg(s, i); out.push("{", this.fix(a), "}"); }
         else if (cmd === "href" || cmd === "hyperlink" || cmd === "hypertarget") { [[, a], i] = args(s, i, 2); out.push(this.fix(a)); }
@@ -539,7 +562,7 @@ const flatten = (() => {
     }
     formula(s, inline = false) {
       if (inline) s = split(s, ROW).join(" ");
-      return this.fix(s).replace(/~/g, " ").replace(/\s+/g, " ").replace(/\{\\displaystyle\s*/g, "{").trim();
+      return outsideChem(this.fix(s), t => t.replace(/~/g, " ").replace(/\s+/g, " ").replace(/\{\\displaystyle\s*/g, "{")).trim();
     }
     nextEq() { return this.step("equation", "equation", this.within); }
 
@@ -575,14 +598,14 @@ const flatten = (() => {
           });
         }
         const env = star === "gather" || star === "multline" ? "gathered" : "aligned";
-        f = rows.length === 1 ? rows[0].split(" & ").filter(x => x).join(" ").replace(/ (\\text\{\([\w.]+\)\})$/, " \\qquad $1") : `\\begin{${env}} ${rows.join(" \\\\ ")} \\end{${env}}`;
+        f = rows.length === 1 ? outsideChem(rows[0], t => t.split(" & ").filter(x => x).join(" ")).replace(/ (\\text\{\([\w.]+\)\})$/, " \\qquad $1") : `\\begin{${env}} ${rows.join(" \\\\ ")} \\end{${env}}`;
       } else {
         const n = num(s);
         f = this.formula(s);
         if (split(f, ROW).length > 1 || split(f, CELL).length > 1) f = `\\begin{aligned} ${f} \\end{aligned}`;
         if (n) f += ` \\qquad ${paren(n)}`;
       }
-      f = f.replace(/\s+/g, " ").replace(/\n/g, " ").trim();
+      f = outsideChem(f, t => t.replace(/\s+/g, " ")).trim();
       void before;
       this.flush();
       if (f) this.blocks.push({ kind: "math", text: `$$${f}$$`, rows: height(f) });
@@ -630,14 +653,14 @@ const flatten = (() => {
 
     // --- tables
     table(s) {
-      const rows = split(s, ROW).map(r => split(r.replace(/\\(?:hline|toprule|midrule|bottomrule|endhead|endfoot|endfirsthead|endlastfoot|centering|small|footnotesize|scriptsize)(?![A-Za-z])(?:\[[^\]]*\])?|\\(?:cmidrule|cline)\s*(?:\([^)]*\))?\s*\{[^}]*\}|\\addlinespace(?:\[[^\]]*\])?/g, ""), CELL).flatMap(c => {
+      const rows = split(s, ROW).map(r => split(outsideChem(r, t => t.replace(/\\(?:hline|toprule|midrule|bottomrule|endhead|endfoot|endfirsthead|endlastfoot|centering|small|footnotesize|scriptsize)(?![A-Za-z])(?:\[[^\]]*\])?|\\(?:cmidrule|cline)\s*(?:\([^)]*\))?\s*\{[^}]*\}|\\addlinespace(?:\[[^\]]*\])?/g, "")), CELL).flatMap(c => {
         const m = /^\s*\\multicolumn\s*(?=\{)/.exec(c);
         if (!m) return [c];
         const [[n, , x]] = args(c, m[0].length, 3);
         return [x, ...Array(Math.max(0, Math.min(40, +n || 1) - 1)).fill("")];
       })).filter(r => r.some(c => c.trim()));
       if (!rows.length) return;
-      const cells = rows.map(r => r.map(c => ({ math: this.inner(c.trim(), "", true).replace(/\s+/g, " ").trim(), text: this.line(c) })));
+      const cells = rows.map(r => r.map(c => ({ math: outsideChem(this.inner(c.trim(), "", true), t => t.replace(/\s+/g, " ")).trim(), text: this.line(c) })));
       const cols = Math.max(...cells.map(r => r.length));
       const width = c => c.math.replace(/\\(?:text|textbf|emph|texttt|textsf|textsc|mathrm|mathbf)\{|\\[A-Za-z]+|[{}$^_]/g, m => m.length > 2 && !m.endsWith("{") ? "x" : "").length * .45;
       const total = Array.from({ length: cols }, (_, k) => Math.max(...cells.map(r => r[k] ? width(r[k]) : 0))).reduce((a, b) => a + b + 1, 0);
@@ -778,7 +801,7 @@ const flatten = (() => {
         if (/^(If|ElsIf|For|ForAll|While|Until|IF|ELSIF|FOR|WHILE|Function|Procedure)$/.test(m[1])) { [c, j] = arg(piece, j); this.walk(c); if (/^(Function|Procedure)$/.test(m[1])) { [c, j] = arg(piece, j); this.text("("); this.walk(c); this.text(")"); } }
         this.walk(piece.slice(j));
         this.cur = this.cur.map(r => r.t === undefined ? r : { ...r, t: r.t.replace(/\s*\n\s*/g, " ") });
-        const text = this.render(this.cur).replace(/[ \t\n]+/g, " ").trimEnd();
+        const text = outsideChem(this.render(this.cur), t => t.replace(/[ \t\n]+/g, " ")).trimEnd();
         this.cur = [];
         if (text.trim()) this.blocks.push({ kind: "alg", text });
         if (/^(If|ElsIf|Else|For|ForAll|While|Repeat|Loop|Function|Procedure|IF|ELSIF|ELSE|FOR|FORALL|WHILE|REPEAT)$/.test(m[1])) depth++;
@@ -856,6 +879,11 @@ const flatten = (() => {
             else if (s[j] === "{") depth++;
             else if (s[j] === "}") depth--;
             else if (s[j] === "$" && depth <= 0) break;
+          }
+          // Don't invent a closing dollar after an unfinished argument.
+          if (j >= n && /\\ce\s*\{/.test(s.slice(from))) {
+            this.cur.push({ raw: s.slice(i) });
+            break;
           }
           if (dd) this.display("[", s.slice(from, j)); else this.math(this.formula(s.slice(from, j), true));
           i = j + (dd ? 2 : 1);
