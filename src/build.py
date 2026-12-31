@@ -1037,13 +1037,18 @@ def match_close():
 e.ctx([([], {f"o_{d}_ord": f"o_{d}_in{x}" for d in LV}, [f"M_{m_}"]) for x, m_ in (("D", "disp"), ("T", "styT"), ("S", "styS"), ("U", "styU"))],
       see=SEEN | set().union(*(OPS(d) for d in LV)), tag="styles of groups")
 match_close()
-# \\frac{a}2: a lone token is the second argument
-e.ctx([([{f"c_{d}_{n}" for n in NUMS}], {m: [f"vo_{d}_g", m, f"vc_{d}"] for m in {"M_" + n for n, c in tokens.items() if c}}, []) for d in LV],
-      see=ALLTOK | VC | VO | set().union(*(CLS(d) | OPS(d) for d in LV)), tag="bare second argument")
+mark("M_bare_o", "M_bare_c")
+bare = {"M_" + n: ["M_bare_o", "M_" + n, "M_bare_c"] for n, c in tokens.items() if c}
+# Read the depth of an implicit pair from the first argument,
+# instead of keeping seven copies of the alphabet.
+e.ctx([([{f"c_{d}_{n}" for d in LV for n in NUMS}], bare, [])],
+      see=ALLTOK | VC | VO | {"M_bare_o"} | set().union(*(CLS(d) | OPS(d) for d in LV)), tag="bare second argument")
 allc = set().union(*(CLS(d) for d in LV))
 allo = set().union(*(OPS(d) for d in LV))
 view = ALLTOK | VC | VO | allc | allo
-e.ctx([*[([f"c_{d}_{n}"], {f"vo_{d}_g": f"o_{d}_{DENS[n]}"}, []) for d in LV for n in NUMS], ([], opens("ord"), []),
+e.ctx([*[([f"c_{d}_{n}"], {g: f"o_{d}_{r}"}, []) for d in LV for n, r in DENS.items() for g in (f"vo_{d}_g", "M_bare_o")],
+       *[([f"o_{d}_{r}", set(bare)], {"M_bare_c": f"c_{d}_{r}"}, []) for d in LV for r in DENS.values()],
+       *[([], {f"vo_{d}_g": f"o_{d}_ord"}, []) for d in LV],
        *[([f"c_{d}_sub", "M_sup"], {f"o_{d}_sup": f"o_{d}_sup2"}, []) for d in LV],
        *[([f"c_{d}_sup", "M_sub"], {f"o_{d}_sub": f"o_{d}_sub2"}, []) for d in LV],
        *[([f"c_{d}_lo", "M_sup"], {f"o_{d}_sup": f"o_{d}_hi2"}, []) for d in LV],
