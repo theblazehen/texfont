@@ -243,7 +243,24 @@ def chemistry():
     check(r"\newcommand{\water}{\ce{H2O}}$\water$", "${" + CASES["H2O"] + "}$")
     check(r"\def\pair#1#2{\ce{#1} + \ce{#2}}$\pair{H2}{O2}$", r"$\ce{H2} + \ce{O2}$")
     check(r"\def\pair#1#2{#1+#2}$\pair{\ce{H2}}{\ce{O2}}$", r"$\ce{H2} + \ce{O2}$")
-    check(r"\ce{H2O}")
+    # Outside math, \ce is a formula of its own.
+    for s, body in CASES.items():
+        check(ce(s), "${" + body + "}$")
+        check("Mix " + ce(s) + ", then", "Mix ${" + body + "}$, then")
+    for s in UNSUPPORTED:
+        check("Mix " + ce(s) + ", then")
+    h, tex = r"\ce{H2O}", "{" + CASES["H2O"] + "}"
+    for a in ("$x$", r"\(x\)", "$$x$$", r"\[x\]", r"\begin{equation}x\end{equation}", r"$x+\ce{CO2}$", h):
+        b = a.replace(h, f"${tex}$")
+        check(f"{a} {h} {a}", f"{b} ${tex}$ {b}")
+        check(f"{h}, {a}, {h}", f"${tex}$, {b}, ${tex}$")
+    for a, b in DELIMS:
+        check(f"{a}{h}+{h}+x{b} {h}", f"{a}{tex}+{tex}+x{b} ${tex}$")
+    check(f"It costs $5 per {h} or $6 per {h}.", rf"It costs \$5 per ${tex}$ or \$6 per ${tex}$.")
+    check(f"{h} for $5", rf"${tex}$ for \$5")
+    check(rf"$K_{h}$", f"$K_{tex}$")
+    check(rf"\newcommand{{\water}}{{{h}}}Pure \water, $\water$", f"Pure ${tex}$, ${tex}$")
+    check(rf"{{{h}}}", rf"\{{${tex}$\}}")
     check(r"$\ce H2O$")
     check(r"$\ce {H2O}$", "${" + CASES["H2O"] + "}$")
     check(r"$\ce{H2O$ $x$", r"\$\textbackslash{}ce\{H2O\$ $x$")
@@ -303,12 +320,13 @@ def chemistry():
         if [(g, y) for g, _, y in drawn(s) if g.startswith("ar_")] != [(h, 250) for h in heads]:
             print("  BAD arrowheads", s)
             bad += 1
-        check(s[:-1])
+        check(s[:-1], r"\$" + s[1:-1])  # without its dollar it is chemistry in text
     s = r"$\ce{2H2 + O2 -> 2 H2O}$"
-    for i in range(1, len(s)):
+    for i in range(1, len(s) - 1):
         check(s[:i])
     check(s, "${" + CASES["2H2 + O2 -> 2 H2O"] + "}$")
-    check(s[:-1])  # Backspace
+    check(s[:-1], r"\$" + s[1:-1])  # Backspace
+    check(s[:-2])
     # At 2^20 font units the last width no longer fits. The same
     # drawings must switch from hanging marks to cursive positioning.
     for count, hanging in [(100, True), (240, False)]:

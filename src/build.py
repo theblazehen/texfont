@@ -713,6 +713,7 @@ for a, cmds, got in styled_runs:
     e.ctx([([got], {RB: "nul"}, []), ([cmds | {"nul"}], {LB: "nul"}, [got]), ([], {c: "nul" for c in cmds}, [LB, got]),
            ([], {c: "nul" for c in cmds}, ["nul", got])], base=True, tag=f"braces {a}")
 
+mark("m_co", "m_cc")  # around an accepted \\ce{...}
 ce_fail, ce_tok, ce_spell = chem.install(e, t, C, ce, ALPH["rm"], alph_glyphs["rm"], cmd_tok)
 
 # \\operatorname*{argmax}, \\not=, \\sqrt[3], \\big(
@@ -803,7 +804,7 @@ e.ctx([([ONE | FRAC], wrap, []), ([ONE | FRAC, SPACE], wrap, []),
 # =============================================================================
 # 2. Find formulas and number the braces by depth
 # =============================================================================
-DOL = {"d": "$", "dd": "$$", "lb": "\\[", "rb": "\\]", "lp": "\\(", "rp": "\\)", "be": "", "ee": ""}
+DOL = {"d": "$", "dd": "$$", "lb": "\\[", "rb": "\\]", "lp": "\\(", "rp": "\\)", "be": "", "ee": "", "ce": ""}
 for r in ("d", "do", "dc", "dn", "dd", "lb", "rb", "lp", "rp", "be", "ee"):
     mark("m_" + r)
 for k in "gilm":
@@ -838,7 +839,7 @@ e.simple({t("$"): "m_d", "dollars": "m_dd", C("["): "m_lb", C("]"): "m_rb", C("(
 # Matching every character together with the one before it, and changing
 # nothing, flags every position as unsafe.
 SOLID = {g for g, k in e.kind.items() if k == 1 and g[0] != "z" and g not in outline or g[:2] in ("t_", "a_") or g.split("_")[0] in STYLED} | \
-    {f"m{x}_{k}" for x in "oc" for k in "gilm"} | set(DELG) | {f"m_{r}" for r in ("d", "do", "dc", "dn", "dd", "lb", "rb", "lp", "rp", "be", "ee")} | \
+    {f"m{x}_{k}" for x in "oc" for k in "gilm"} | set(DELG) | {f"m_{r}" for r in ("d", "do", "dc", "dn", "dd", "lb", "rb", "lp", "rp", "be", "ee", "co", "cc")} | \
     {g for g in e.kind if g[:3] in ("Bm_", "Em_")} | {"AMP", "CR"}
 SOLID.difference_update(ce.ligatures)  # as before, text ligatures only take part in the final text pass
 e.ctx([([SOLID], {g: g for g in SOLID}, [])], base=True, tag="paragraph is one unit")
@@ -854,6 +855,17 @@ OPENERS = {"m_d": ("T", "d"), "m_do": ("T", "d"), "m_dd": ("D", "dd"), "m_lb": (
 for s, l in dict.fromkeys(OPENERS.values()):
     mark(f"o0_{s}_{l}")
 CLOSERS = {"m_d": "d", "m_dc": "d", "m_dd": "dd", "m_rb": "rb", "m_rp": "rp", "m_ee": "ee"}
+
+# \\ce works in text too: outside math its ends open and close a formula. Inside,
+# they do nothing. A dollar only opens math here if the next one can close it,
+# so that chemistry can follow a price.
+inside = {g: mark("i" + g) for g in OPENERS}
+e.ctx([([set(inside.values())], dict.fromkeys(CLOSERS), []), ([], inside, [set(CLOSERS)])], see=set(OPENERS), tag="chemistry in text")
+within = {g: mark("i" + g) for g in ("m_co", "m_cc")}
+e.ctx([([{*inside.values(), *within.values()}], within, [])], see={*OPENERS, *CLOSERS}, tag="chemistry in text")
+e.simple({i: g for g, i in inside.items()}, "chemistry in text")
+OPENERS["m_co"], CLOSERS["m_cc"] = ("T", "ce"), "ce"
+mark("o0_T_ce")
 O0 = {f"o0_{s}_{l}" for s, l in OPENERS.values()}
 OK3 = "gilm"
 BADS = {f"E_{x}{k}" for x in "oc" for k in OK3}
@@ -863,7 +875,7 @@ def ob_(d): return {f"o_{d}_{k}" for k in OK3}
 def cb_(d): return {f"c_{d}_{k}" for k in OK3}
 
 
-rules = []
+rules = [([], {"m_co": "o0_T_ce"}, [])]
 for d in range(0, DEPTH + 1):
     prev = (O0 if d == 0 else ob_(d)) | (cb_(d + 1) if d < DEPTH else set())
     m = {}
@@ -899,6 +911,7 @@ for n, x in {**ENVS, **TOPENVS}.items():
     if n != "arrayl":
         valid[f"Em_{n}"] = f"R_{KINDS[x[2]]}" if x[1:] else "M_nul"
 valid["AMP"], valid["CR"] = mark("AMPv"), mark("CRv")
+valid.update(dict.fromkeys(within.values(), "M_nul"))
 e.ctx([([OK], valid, [])], see=O0 | BAD0 | C0, tag="valid braces")
 back = {}
 for k, (o, c) in {"g": ([LB], [RB]), "i": ("nul", "nul"), "l": ("nul", "nul"), "m": ("nul", "nul")}.items():
@@ -915,6 +928,7 @@ for r, (_, _, spell) in DELG.items():
 for g in [g for g in e.kind if g[:3] in ("Bm_", "Em_")]:
     back[g] = SPELL[("begin_" if g[0] == "B" else "end_") + g[3:]]
 back["AMP"], back["CR"] = t("&"), lit("\\\\")
+back.update(dict.fromkeys(within.values(), "nul"))
 e.simple(back, "undo outside math")
 
 # characters after an opener are tokens; converted ones vanish from view, so
@@ -2533,13 +2547,13 @@ def main(out="dist/texfont"):
     fb.setupHorizontalMetrics(metricsH)
     fb.setupHorizontalHeader(ascent=1050, descent=-550)
     fb.setupNameTable({"familyName": "TexFont", "styleName": "Regular", "psName": "TexFont-Regular", "fullName": "TexFont",
-                       "uniqueFontIdentifier": "TexFont 2.0", "version": "Version 2.000",
+                       "uniqueFontIdentifier": "TexFont 2.1", "version": "Version 2.100",
                        "licenseDescription": "Outlines from New Computer Modern and Latin Modern. This font is released under the GUST Font License.",
                        "licenseInfoURL": "https://tug.org/fonts/licenses/GUST-FONT-LICENSE.txt",
                        "vendorURL": "https://github.com/theblazehen/texfont"})
     fb.setupOS2(sTypoAscender=1050, sTypoDescender=-550, sTypoLineGap=0, usWinAscent=1050, usWinDescent=550,
                 fsSelection=0xC0, fsType=0, version=4, sxHeight=431, sCapHeight=683)
-    fb.font["head"].fontRevision = 2.0
+    fb.font["head"].fontRevision = 2.1
     # Without these, Windows takes the font for one without Latin letters, and Word uses Courier New.
     fb.font["OS/2"].recalcCodePageRanges(fb.font)
     fb.setupPost()

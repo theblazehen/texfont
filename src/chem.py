@@ -556,8 +556,8 @@ def install(e, t, cmd, quote, roman, alphabet, symbols):
     good = {g: mark(g + "_good") for g in prefixes}
     e.ctx([([], good, [accepted])], see={end}, tag=tag)
     for g, w in prefixes.items():
-        source[good[g]], output[good[g]] = w, ["ib"]
-    source[accepted], output[accepted] = "}", ["ie"]
+        source[good[g]], output[good[g]] = w, ["m_co", "ib"]
+    source[accepted], output[accepted] = "}", ["ie", "M_nul", "m_cc"]
 
     # Reuse the ordinary alphabet, digits and punctuation whenever they
     # have both the desired math token and the same spelling outside math.
@@ -570,7 +570,7 @@ def install(e, t, cmd, quote, roman, alphabet, symbols):
     def emit(w, tokens):
         out = []
         for x in tokens:
-            if x in ("ib", "ie"):
+            if x in ("ib", "ie", "m_co", "m_cc"):
                 out.append(x)
             else:
                 if (w, x) not in shared:

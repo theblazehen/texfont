@@ -26,7 +26,7 @@ Leave plenty of line height, because a font can't push lines apart to make room 
 | `$$...$$` `\[...\]` | The same in display style, with big operators |
 | `\frac` `\sqrt[3]{x}` `\binom` `\left( \right)` `\hat` `\underbrace` | Fractions, roots, stretchy delimiters and accents |
 | `\sum` `\int` `\lim` `\xrightarrow` | Operators, with their limits in the right place |
-| `\ce{2H2 + O2 -> 2H2O}` `\ce{SO4^2-}` | Chemical formulas and reactions in math |
+| `\ce{2H2 + O2 -> 2H2O}` `\ce{SO4^2-}` | Chemical formulas and reactions, in text or in math |
 | `\mathbb` `\mathcal` `\mathbf` `\text`, Greek, about 450 symbols | Letters and symbols |
 | `matrix` `cases` `aligned` `array` `gather` and friends | Up to 10 columns and 20 rows |
 | `\newcommand` `\renewcommand` `\def` `\DeclareMathOperator` | Your own macros, with up to 4 arguments, for the rest of the line |
@@ -40,7 +40,7 @@ Press Backspace after a formula and its source comes back, so you can edit it an
 |---|---|
 | Formulas in 94 recent arXiv papers it wasn't tuned on | 82,244 of 82,294 typeset in full (99.94%): 75,142 of 75,148 inline, 7,102 of 7,146 displayed |
 | 924 sample lines in HarfBuzz 10.2, 12.1, 14.2 and 15.0, and in HarfRust 0.16 | The same glyphs in the same places in all five |
-| Shaping a line of 830 characters | about 45 ms |
+| Shaping a line of 830 characters | about 30 ms |
 
 "Typeset" means that nothing was left as source, not that every formula was compared with TeX by eye. The papers go through [`flatten.js`](site/flatten.js) first, which puts each paragraph on one line and expands package macros. The [demo page](https://theblazehen.github.io/texfont/) does the same when you open a paper there.
 
@@ -67,7 +67,7 @@ Macros run before all that, as their own little machine: `\newcommand` stores th
 - **Size.** The OTF is 7.4 MB, and the WOFF2 is 1.34 MB.
 - **Screen readers read the source.** They say "dollar backslash frac" instead of the math. On pages that people read, supply MathML as well, or use MathML, MathJax or KaTeX instead.
 - **Safari needs help from the page.** It measures a line by its source, so it can break a formula that would fit, and it widens spaces inside math. In your own pages, set `white-space: pre` on the text box and start each line with the invisible character U+FE0E.
-- **It depends on the app.** I've tested Chromium, Firefox, Safari 27 and Pango, the text library in GTK apps such as Geany. People report that TextEdit and LibreOffice work too. On Windows, formulas come out right in WPF apps, while RichEdit text boxes show the source. Apps that use the text layout of DirectWrite show most formulas, but some, such as `$C_1,C_2,C_3$`, still come out as source. I haven't tested Notepad and Word themselves. If you try another app, please [open an issue](https://github.com/theblazehen/texfont/issues) and say what happened.
+- **It depends on the app.** I've tested Chromium, Firefox, Safari 27 and Pango, the text library in GTK apps such as Geany. People report that TextEdit and LibreOffice work too. On Windows, formulas come out right in WPF apps, while RichEdit text boxes show the source. Apps that use the text layout of DirectWrite show most short formulas, but many longer ones still come out as source. I haven't tested Notepad and Word themselves. If you try another app, please [open an issue](https://github.com/theblazehen/texfont/issues) and say what happened.
 
 ## Build it
 
