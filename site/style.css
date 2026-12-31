@@ -23,6 +23,14 @@
   font-display: swap;
 }
 
+/* Only Safari uses this one, see below */
+@font-face {
+  font-family: "LMRoman";
+  src: url("assets/lmroman-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
 :root {
   /* Colour tokens — chalk on a blackboard, and grey-green paper */
   --bg: #e9ece5;
@@ -196,6 +204,21 @@ body.raw-source .fit,
 
 .source-widths body:not(.raw-source) [data-ui] .wb__editor:not(.source) {
   white-space: pre;
+}
+
+/* Safari takes about 20 ms to shape one word in TexFont, and shapes them all again when another
+   font arrives. So each part of the page waits for page.js, and plain sentences never need TexFont. */
+.safari body:not(.raw-source) :is(.topbar, main > section, .footer):not(.set) {
+  --font-tex: "LMRoman", serif;
+  --font-active: var(--font-tex);
+}
+
+.safari body:not(.raw-source) :is(.hero__lead, .sec-head__lead) {
+  font-family: "LMRoman", serif;
+}
+
+.safari body:not(.raw-source) .tex-inline {
+  font-family: var(--font-active);
 }
 
 .source-widths main {

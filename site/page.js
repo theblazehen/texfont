@@ -142,13 +142,29 @@
     statusEl.hidden = !text;
   }
 
-  const ready = document.fonts.load('100px TexFont').then(() => {
-    if (!pen) return;
+  const markLines = () => { t.value = t.value.replace(/^(?=.)/gm, FULL_SHAPING); };
+
+  const safari = document.documentElement.classList.contains('safari');
+  if (safari) {
+    sourceWidths = true;
+    markLines();
+  }
+  const fonts = ['100px TexFont', ...(safari ? ['100px LMRoman', '100px NewCMSans', 'bold 100px NewCMSans'] : [])];
+  const ready = Promise.allSettled(fonts.map((f) => document.fonts.load(f))).then(() => {
     pen.font = '100px TexFont';
+    if (safari) return;
     findSourceWidths();
-    if (!sourceWidths) return;
-    document.querySelectorAll('.tex-inline').forEach(fit);
-    t.value = t.value.replace(/^(?=.)/gm, FULL_SHAPING);
+    if (sourceWidths) markLines();
+  });
+
+  // Safari shows each part of the page in TexFont as soon as that part is ready.
+  ready.then(async () => {
+    for (const part of document.querySelectorAll('.topbar, main > section, .footer')) {
+      part.querySelectorAll('.tex-inline').forEach(fit);
+      if (part.contains(examplesBody)) fillExamples();
+      part.classList.add('set');
+      if (safari) await new Promise((painted) => requestAnimationFrame(() => setTimeout(painted)));
+    }
   });
 
   // Copied text is the reader's LaTeX, without FULL_SHAPING.
@@ -216,8 +232,9 @@ na\"ive caf\'e, Erd\H{o}s, 50\%, wait\ldots
 `.trim().split('\n');
 
   const INITIAL_SHOWN = 10;
+  const unmeasured = []; // rows that nobody has asked for yet
 
-  ready.then(() => {
+  function fillExamples() {
     const frag = document.createDocumentFragment();
     EXAMPLES.forEach((text, idx) => {
       const row = document.createElement('tr');
@@ -227,8 +244,9 @@ na\"ive caf\'e, Erd\H{o}s, 50\%, wait\ldots
       shown.className = 'shown';
       const d = document.createElement('div');
       d.textContent = text;
-      room(d, text);
-      fit(d);
+      const measure = () => { room(d, text); fit(d); };
+      if (idx < INITIAL_SHOWN || examplesTable.classList.contains('is-expanded')) measure();
+      else unmeasured.push(measure);
       shown.appendChild(d);
 
       const srcCell = document.createElement('td');
@@ -260,10 +278,11 @@ na\"ive caf\'e, Erd\H{o}s, 50\%, wait\ldots
       frag.appendChild(row);
     });
     examplesBody.appendChild(frag);
-  });
+  }
 
   toggleExamplesBtn?.addEventListener('click', () => {
     const open = examplesTable.classList.toggle('is-expanded');
+    unmeasured.splice(0).forEach((measure) => measure());
     toggleExamplesBtn.setAttribute('aria-expanded', String(open));
     toggleExamplesBtn.textContent = open ? 'Show fewer' : `Show all ${EXAMPLES.length}`;
   });
