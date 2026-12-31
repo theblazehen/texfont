@@ -1,7 +1,10 @@
 """Build texfont: an OpenType font that typesets TeX math while it is shaped."""
 import bisect
+import collections
+import functools
 import itertools
 import json
+import re
 import string
 import sys
 import time
@@ -14,13 +17,13 @@ from fontTools.misc.psCharStrings import T2CharString, calcSubrBias
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.transformPen import TransformPen
-from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib import TTFont, newTable, woff2
 from fontTools.ttLib.tables import otTables as ot
 import uharfbuzz as hb
 
 import symbols as S
 import macros
-from engine import Engine, layout_table
+from engine import FLAGS, Engine, layout_table
 
 UNIT = 10  # horizontal resolution, font units
 
@@ -57,6 +60,9 @@ HEX = range(16)
 J = range(3)
 
 e = Engine()
+# steps of HV and of a matrix's rows, the ones seen most in papers first: rules that exclude
+# each other are tried in this order
+e.often = [0, 45, 30, 49, 54, 15, 29, 50, 32, 12, 33, 19, 4, 8, 6, 28, 40, 22, 11, 9, 5, 34, 24, 87, 60, 77, 80, 65, 2, 47]
 mark, base = e.mark, e.base
 outline = {}  # glyph -> [(font, source glyph, transform)] or a rectangle
 advance = {}
@@ -589,15 +595,16 @@ for name, cp in S.ACCENTS.items():
 _h = dict(zip(_v.HorizGlyphCoverage.glyphs, _v.HorizGlyphConstruction))
 ACCH = {"tilde": 668, "dot": 668, "ddot": 668, "bar": 568, "check": 628, "vec": 714}  # heights in Computer Modern, 694 otherwise
 XHT = [435, 301, 217]  # x-heights
-WIDTHS = {}  # wide accent -> [(covers at least this many units, glyph)]
+WIDTHS, WIDEST = {}, {}  # width -> wide accents that fit at that width
 for name, cp in S.WIDE.items():
     gs = [v.VariantGlyph for v in _h[mg(cp)].MathGlyphVariantRecord]
     for z, k in enumerate([1, 0.7, 0.5]):
-        WIDTHS[name, z] = []
         for i, (w, x0, x1, y0) in enumerate([(556, -5, 561, 562), (1000, -4, 1003, 575), (1444, -3, 1446, 575)] if name == "widehat" else [(556, 0, 555, 608), (1000, 0, 999, 624), (1444, 0, 1443, 623)]):
             g = min(gs, key=lambda g: abs(bounds("math", g)[2] - bounds("math", g)[0] - w))
             accent(f"acc_{name}_{i}_{z}", "math", g, k, x0, x1, y0, 0)
-            WIDTHS[name, z].append((round(w * k / UNIT), f"acc_{name}_{i}_{z}"))
+            lo = round(w * k / UNIT) if i else 0
+            key = f"PW_{name}_{z}"
+            WIDEST[key] = WIDTHS.setdefault(lo, {})[key] = f"acc_{name}_{i}_{z}"
 
 # =============================================================================
 # 1. Lexer: works on ordinary glyphs, before anything is known about math mode
@@ -819,7 +826,7 @@ for k in "gilm":
 for l in DOL:
     mark(f"bad_{l}", f"txt_{l}", f"c0_{l}")
 OPENERS = {"m_d": ("T", "d"), "m_do": ("T", "d"), "m_dd": ("D", "dd"), "m_lb": ("D", "lb"), "m_lp": ("T", "lp"), "m_be": ("D", "be")}
-for s, l in set(OPENERS.values()):
+for s, l in dict.fromkeys(OPENERS.values()):
     mark(f"o0_{s}_{l}")
 CLOSERS = {"m_d": "d", "m_dc": "d", "m_dd": "dd", "m_rb": "rb", "m_rp": "rp", "m_ee": "ee"}
 O0 = {f"o0_{s}_{l}" for s, l in OPENERS.values()}
@@ -1106,17 +1113,38 @@ def own(r, s):
 CROLES = ["ord", "inD", "inT", "inS", "inU", "lr", "num1", "den", "sup", "sub", "sup1", "sub1", "sup2", "sub2", "rad", "overline",
           "hi", "lo", "hi1", "lo1", "hi2", "lo2", "underline", "ub", "ob", "ubn1", "ubd", "obn1", "obd", "xra", "xla", *(x for n in NUMS[1:] for x in (NUM1[n], DENS[n]))] + \
     [f"acc_{a}" for a in [*S.ACCENTS, *S.WIDE]] + [f"ar_{a}" for a in S.AROUND] + [f"mat_{x}" for x in TABLES] + CELLS
+
+
+def opened(d, r, s):
+    # A cell has its own style. A matrix, style switch, frame or brace
+    # only needs to know whether the outer atom is in a script.
+    if r in CELLS:
+        s = 0
+    elif r.startswith(("mat_", "in")) or r in ("ar_boxed", "ub", "ob", "ubn", "obn"):
+        s = int(s >= SC)
+    return f"o_{d}_{r}_{s}"
+
+
+def closed(d, r, s):
+    # The next atom sees the parent's style on the closing brace.
+    if r in CELLS:
+        _, x, k = r.split("_")
+        r = f"col_{MAT[x][1](int(k))}_{k}"
+    elif r.startswith("in"):
+        r = "in"
+    return f"c_{d}_{r}_{s}"
+
+
 for d in LV:
-    for r in set(ROLES + CROLES):
-        for s in STY:
-            mark(f"o_{d}_{r}_{s}", f"c_{d}_{r}_{s}")
+    for s in STY:
+        mark(*(opened(d, r, s) for r in ROLES), *(closed(d, r, s) for r in CROLES))
 for d in LV:
     rs = []
     for s in STY:
         parents = ({f"ok_{'DT'[s]}"} if s < 2 else set()) if d == 1 else \
-            {f"o_{d-1}_{r}_{p}" for r in ROLES for p in STY if own(r, p) == s}
-        rs.append(([parents], {**{f"o_{d}_{r}": f"o_{d}_{r}_{s}" for r in ROLES},
-                               **{f"c_{d}_{r}": f"c_{d}_{r}_{s}" for r in CROLES}}, []))
+            {opened(d-1, r, p) for r in ROLES for p in STY if own(r, p) == s}
+        rs.append(([parents], {**{f"o_{d}_{r}": opened(d, r, s) for r in ROLES},
+                               **{f"c_{d}_{r}": closed(d, r, s) for r in CROLES}}, []))
     e.ctx(rs, tag="styles")
 
 # =============================================================================
@@ -1135,10 +1163,10 @@ for d in LV0:
     for c in CLASSES:
         mark(f"C_{c}_{d}_0", f"C_{c}_{d}_1", *(f"CS_{c}_{d}_{x}" for x in range(5)))
     for v in range(NV):
-        mark(f"HR_{d}_{v}", f"DR_{d}_{v}", f"HA_{d}_{v}", f"DA_{d}_{v}")
+        mark(f"HR_{d}_{v}", f"DR_{d}_{v}")
     if d:
         for j, v in itertools.product(J, HEX):
-            mark(f"r_{d}_{j}_{v}", f"a_{d}_{j}_{v}_0", f"a_{d}_{j}_{v}_1")
+            mark(f"r_{d}_{j}_{v}")
 
 
 def digits(d, w):
@@ -1150,7 +1178,9 @@ def skewed(d, n, z):
     k = round(SKEW.get(n, 0) * SCALE[z + 1] / UNIT) if d and z < 3 else 0
     return [mark(f"SW_{d}_{k}")] if k else []
 def ic(d, n): return [mark(f"IC_{d}_{n}")] if n > 1 else []
-def zero(d): return [f"r_{d}_{j}_0" for j in J if d] + [f"HR_{d}_0", f"DR_{d}_0"]
+def zero(d): return [mark(f"r0_{d}_{j}") for j in J] + [mark(f"HR0_{d}"), mark(f"DR0_{d}")]  # what a box starts from
+def tall(d): return {f"HR0_{d}"} | {f"HR_{d}_{v}" for v in range(NV)}
+def deep(d): return {f"DR0_{d}"} | {f"DR_{d}_{v}" for v in range(NV)}
 def cmark(c, d, s): return f"C_{c}_{d}_{int(s >= SC)}"
 
 
@@ -1182,11 +1212,11 @@ for d, s in itertools.product(LV0, STY):
     if d == 0:
         if s > T:
             continue
-        see = {f"ok_{'DT'[s]}"} | {f"c_1_{r}_{s}" for r in CROLES}
+        see = {f"ok_{'DT'[s]}"} | {closed(1, r, s) for r in CROLES}
     else:
-        see = {f"o_{d}_{r}_{p}" for r in ROLES for p in STY if own(r, p) == s}
+        see = {opened(d, r, p) for r in ROLES for p in STY if own(r, p) == s}
         if d < DEPTH:
-            see |= {f"c_{d+1}_{r}_{s}" for r in CROLES}
+            see |= {closed(d+1, r, s) for r in CROLES}
     m = {}
     for n, cls in tokens.items():
         z = 3 if s == D and (n, 3) in metrics else SIZE[s]
@@ -1209,6 +1239,7 @@ for d, s in itertools.product(LV0, STY):
 e.ctx(rs, see={x for x in e.kind if x[:2] in ("o_", "c_") and x[-1] in "0123" and x.count("_") >= 3}, tag="atoms")
 
 m = {f"ok_{x}": ["OP_0"] for x in "DT"}
+zero(0)
 BDL = [5, 3, 2, 1]  # \\binom's parentheses: index into DTOT, by style
 NDS = 12  # null delimiter space around fractions
 
@@ -1249,21 +1280,21 @@ for d, s in itertools.product(LV, STY):
         m[f"o_{d}_{r}_{s}"] = [cmark("r", p, s), kern(25)] + digits(p, 25) + [mark("Px")] + z
     m[f"o_{d}_underline_{s}"] = [cmark("o", p, s)] + z
     for r in ("ub", "ob"):
-        m[f"o_{d}_{r}_{s}"] = [cmark("p", p, s)] + PH("BS") + z
-        m[f"o_{d}_{r}n_{s}"] = [cmark("p", p, s)] + PH("S") + PH("BS") + z
+        m[opened(d, r, s)] = [cmark("p", p, s)] + PH("BS") + z
+        m[opened(d, r + "n", s)] = [cmark("p", p, s)] + PH("S") + PH("BS") + z
         m[f"o_{d}_{r}d_{s}"] = z
     for a, (cls, pre, _) in S.AROUND.items():
-        m[f"o_{d}_ar_{a}_{s}"] = [cmark(cls, p, s)] + affix(pre, p, s) + z
-    m[f"o_{d}_ar_boxed_{s}"] = [cmark("o", p, s), kern(FBOX)] + z + digits(d, 2 * FBOX)
+        m[opened(d, "ar_" + a, s)] = [cmark(cls, p, s)] + affix(pre, p, s) + z
+    m[opened(d, "ar_boxed", s)] = [cmark("o", p, s), kern(FBOX)] + z + digits(d, 2 * FBOX)
     for x, (_, _, before, _) in TABLES.items():
-        m[f"o_{d}_mat_{x}_{s}"] = [cmark("o", p, s)] + ([kern(before)] + digits(p, before) if before else []) + [mark("PY0")] + z
+        m[opened(d, "mat_" + x, s)] = [cmark("o", p, s)] + ([kern(before)] + digits(p, before) if before else []) + [mark("PY0")] + z
     for x, (n, al, gap, cs) in MAT.items():
         for k in range(n):
             g = round(gap(k) * SCALE[cs]) if k else 0
-            m[f"o_{d}_cell_{x}_{k}_{s}"] = ([mark(f"PC_{d}")] if al(k) != "l" else []) + z + ([kern(g)] + digits(d, g) if g else []) + \
+            m[opened(d, f"cell_{x}_{k}", s)] = ([mark(f"PC_{d}")] if al(k) != "l" else []) + z + ([kern(g)] + digits(d, g) if g else []) + \
                 ([cmark("o", d, cs)] if x in "ae" and k else [])
     for r in ("ord", "inD", "inT", "inS", "inU"):
-        m[f"o_{d}_{r}_{s}"] = [cmark("o", p, s)] + z
+        m[opened(d, r, s)] = [cmark("o", p, s)] + z
     m[f"o_{d}_lr_{s}"] = [cmark("i", p, s)] + z
     m[f"o_{d}_rad_{s}"] = [cmark("o", p, s), mark(f"Pr_{p}")] + z
     m[f"o_{d}_overline_{s}"] = [cmark("o", p, s)] + z
@@ -1284,7 +1315,7 @@ CRAMP = {"ubd", "sub", "sub2", "lo", "lo2", "den", "bden", "dden", "tden", "rad"
 for d in LV:
     mark(*(f"CF_{x}_{b}" for x in (d - 1, d) for b in (0, 1)))
     # restating the parent's mark lets the next group at this level see it too
-    op = {(b, up): {f"o_{d}_{r}_{s}": [f"o_{d}_{r}_{s}", f"CF_{d}_{0 if r in CELLS else 1 if r in CRAMP else b}", f"CF_{d-1}_{up}"] for r in ROLES for s in STY} for b, up in ((0, 0), (1, 1))}
+    op = {(b, up): {opened(d, r, s): [opened(d, r, s), f"CF_{d}_{0 if r in CELLS else 1 if r in CRAMP else b}", f"CF_{d-1}_{up}"] for r in ROLES for s in STY} for b, up in ((0, 0), (1, 1))}
     e.ctx([([f"CF_{d-1}_1"], op[1, 1], []), ([], op[0, 0], [])], see={f"CF_{d-1}_0"}, tag="cramped styles")
 for f in ("Pux", "Pux2", "Plx", "Plx2"):
     mark(*(f"{f}_{s}" for s in range(8)))
@@ -1295,7 +1326,7 @@ e.simple(m, "open boxes")
 for d in LV0:
     seeC = {f"C_{c}_{d}_{b}" for c in CLASSES for b in "01"}
     stop = {f"OP_{d}"}
-    ends = {f"c_{d}_{r}_{s}" for r in CROLES for s in STY} if d else C0
+    ends = {closed(d, r, s) for r in CROLES for s in STY} if d else C0
     tob = {f"C_b_{d}_{b}": f"C_o_{d}_{b}" for b in "01"}
     e.ctx([([stop | {f"C_{c}_{d}_{b}" for c in "bprOu" for b in "01"}], tob, []),
            ([], tob, [ends | {f"C_{c}_{d}_{b}" for c in "rcu" for b in "01"}])], see=seeC | stop | ends, tag="unary minus")
@@ -1344,14 +1375,15 @@ def pitch(x, u, v):
     return round(t_ / VM)
 
 
+# Row heights and depths come only from the box steps and the struts.
+ROW_STEPS = sorted({round(h / VM) for h in HV} | {round(h / VM) for st in STRUT for h in st})
 SKIPS = 2 * NM + 14
-NSUM = 300  # taller than any height that the font can hold
 mark("VS", "TV", "PY", *(f"{f}_{x}" for f in ("RWHr", "RWDr") for x in range(5)))
 for x in range(5):
     mark(f"SK_{x}")
-    for v in range(NM):
+    for v in ROW_STEPS:
         mark(f"SK1_{x}_{v}")
-for v in range(NM):
+for v in ROW_STEPS:
     mark(f"RWH_{v}", f"RWD_{v}", f"SKF_{v}")
 for v in range(TOT):
     mark(f"YT_{v}", f"PY1_{v}", f"PY2_{v}", f"PYv_{v}")
@@ -1374,12 +1406,14 @@ for v in range(NRS):
 for s in STY:
     for f in ("LZ", "Rz", "Rv", "Rw", "Vn", "Vd", "Vdx"):
         mark(f"{f}_{s}", f"{f}_{s + 4}")
-    mark(f"FH_{s + 4}", f"FD_{s + 4}", *(f"{f}t_{s + 4}_{v}" for f in ("FH", "FD") for v in range(NV)))
-    for f in ("FH", "FD", "QH", "QD"):
+    mark(f"QH_{s}", f"QD_{s}")
+for f in ("FH", "FD"):
+    for s in range(8):
         mark(f"{f}_{s}")
-        for v in range(NV):
-            mark(f"QDn_{v}")
-            mark(f"{f}t_{s}_{v}", f"{f}u_{s}_{v}", f"{f}f_{v}")
+mark("QDn")
+for f in ("QH", "QD"):
+    for v in range(NV):
+        mark(f"{f}t_0_{v}", f"{f}u_0_{v}", f"{f}f_{v}")
 for i in range(len(DTOT)):
     mark(f"LZv_{i}")
 for i in range(len(RTOT)):
@@ -1392,7 +1426,7 @@ for f in ("P",):
 for f in ("LH", "LD"):
     mark(f)
     for v in range(NV):
-        mark(f"{f}t_{v}", f"{f}u_{v}")
+        mark(f"{f}u_{v}")
 mark(*(f"{f}_{j}" for f in ("NW", "FW") for j in J), *("Vl1u Vl1o Vl2u Vl2o Vk1u Vk1o Vk2u Vk2o Vbu Vbo Vcu Vco OHw ODw OHW ODW".split()), "FBvu", "FBvd", "FBt", "FBb", "FBb2", "FBt2", "OHf", "ODf")
 for f in ("WH", "WD", "OHW", "ODW", "OHW1", "ODW1"):
     mark(f, *(f"{f}_{v}" for v in range(NV)))
@@ -1425,18 +1459,16 @@ def below(h): return max(600, 167 + HV[h])
 
 def val(f, j, v): return f"{f}_{j}_{v}"
 def anyv(f, j): return {val(f, j, v) for v in HEX}
-def A(d, j, v): return {f"a_{d}_{j}_{v}_0", f"a_{d}_{j}_{v}_1"}
-def Aany(d, j): return set().union(*(A(d, j, v) for v in HEX))
+def A(j, v): return {f"a_{j}_{v}_0", f"a_{j}_{v}_1"}
+def Aany(j): return set().union(*(A(j, v) for v in HEX))
+def total(j, v=None): return ({f"r0_{j}"} if not v else set()) | (Aany(j) if v is None else A(j, v))
 
 
-def fill(d, fams):
-    """Copy the finished running sum of level d into registers next to it."""
+def fill(fams):
+    """Copy the finished running sum of this level into registers next to it."""
     done = [set().union(*(anyv(f, j) for f in fams)) for j in J]
-    rs = []
-    for x in HEX:
-        rs += [([A(d, 0, x), Aany(d, 1), Aany(d, 2)], {f"{f}_0": val(f, 0, x) for f in fams}, []),
-               ([A(d, 1, x), Aany(d, 2), done[0]], {f"{f}_1": val(f, 1, x) for f in fams}, []),
-               ([A(d, 2, x), done[0], done[1]], {f"{f}_2": val(f, 2, x) for f in fams}, [])]
+    rs = [([total(j, x)] + [total(i) for i in range(j + 1, 3)] + done[:j],
+           {f"{f}_{j}": val(f, j, x) for f in fams}, []) for j in J for x in HEX]
     e.ctx(rs, tag=f"fill {fams}")
 
 
@@ -1560,14 +1592,36 @@ def groups(pairs):
     return out.items()
 
 
-SHIFTS = []  # the lookups that place scripts; every level uses the same ones
+def distances(values):
+    """Group equal rows and columns. Rows with zero shifts need finer
+    divisions, so keep them apart from the rest."""
+    rows = groups((i, tuple(row)) for i, row in enumerate(values))
+    for zero in (True, False):
+        part = [(row, xs) for row, xs in rows if (0 in row) == zero]
+        cols = groups((i, tuple(row[i] for row, _ in part)) for i in range(NV))
+        for (row, xs), (_, ys) in itertools.product(part, cols):
+            if y := row[ys[0]]:
+                yield xs, ys, y
 
 
+def shared(make):
+    """Build these lookups once, then use them again at each level."""
+    steps = []
+
+    def run():
+        if steps:
+            for i in steps:
+                e.again(i)
+        else:
+            start = len(e.main)
+            make()
+            steps.extend(range(start, len(e.main)))
+
+    return run
+
+
+@shared
 def place_scripts():
-    if SHIFTS:
-        for i in SHIFTS:
-            e.again(i)
-        return
     ups, downs = {n for n in _remember if n.startswith("PuV")}, {n for n in _remember if n.startswith("PlV")}
     base = lambda p, y: f"{p}_{int(round(y))}"
     rs1, rs2, rs3, rs4 = [], [], [], []
@@ -1578,42 +1632,58 @@ def place_scripts():
             rs1.append(([U], {f"Pux_{s}": PX(y)}, ["ONE", ad(ds)]))
         for y, hs in groups((h, coarse(max(0, HV[h] - XH5[s % 4] - SUBU[s % 4]))) for h in range(NV)):
             rs2.append(([L1], {f"Plx_{s}": PX(y)}, ["ONE", ah(hs)]))
-        for i in (0, 1):  # equal rows and columns together, so that the sets never overlap
-            val = [[coarse(pair(a, h, s)[i]) for h in range(NV)] for a in range(NV)]
-            rows = list(groups((a, tuple(val[a])) for a in range(NV)))
-            cols = list(groups((h, tuple(row[h] for row in val)) for h in range(NV)))
-            for (row, ds), (_, hs) in itertools.product(rows, cols):
-                if y := row[hs[0]]:
-                    if i == 0:
-                        rs1.append(([U], {f"Pux_{s}": PX(y)}, ["TWO", ad(ds), ah(hs)]))
-                        rs4.append(([ah(hs), U], {f"Pux2_{s}": PX(y)}, [ad(ds)]))
-                    else:
-                        rs2.append(([L2], {f"Plx_{s}": PX(y)}, ["TWO", ah(hs), ad(ds)]))
-                        rs3.append(([ad(ds), L2], {f"Plx2_{s}": PX(y)}, [ah(hs)]))
+        shifts = [[pair(a, h, s) for h in range(NV)] for a in range(NV)]
+        for ds, hs, y in distances([[coarse(u) for u, _ in row] for row in shifts]):
+            rs1.append(([U], {f"Pux_{s}": PX(y)}, ["TWO", ad(ds), ah(hs)]))
+            rs4.append(([ah(hs), U], {f"Pux2_{s}": PX(y)}, [ad(ds)]))
+        for hs, ds, y in distances([[coarse(v) for _, v in col] for col in zip(*shifts)]):
+            rs2.append(([L2], {f"Plx_{s}": PX(y)}, ["TWO", ah(hs), ad(ds)]))
+            rs3.append(([ad(ds), L2], {f"Plx2_{s}": PX(y)}, [ah(hs)]))
     # scripts of the levels further out are still waiting, and must not match yet
     waiting = {g for g in e.kind if g.startswith(("Pu_", "Pl_", "Pl2_"))}
     for rs, see, f in ((rs1, ups, "Pux"), (rs2, downs, "Plx"), (rs3, downs, "Plx2"), (rs4, ups, "Pux2")):
         e.ctx(rs + [([see], {f"{f}_{s}": PX(0) for s in range(8)}, [])], see=see | waiting | ad(range(NV)) | ah(range(NV)) | {"ONE", "TWO"}, tag="script distance")
-        SHIFTS.append(len(e.main) - 1)
+
+
+@shared
+def fraction_sizes():
+    for f, first, second, out, shift, axis in (("FH", "NH", "ND", "OH", rnum, AXIS), ("FD", "MD", "MH", "OD", rden, -AXIS)):
+        names, rows, same = {}, {}, {}
+        for s in range(8):
+            floor = DTOT[BDL[s - 4]] / 2 + axis if s > 3 else 0
+            for h in range(NV):
+                row = tuple(idx(max(shift(v, s) + HV[h], floor)) for v in range(NV))
+                # Stacks also read styles 0 and 1, each by its own name.
+                g = f"{f}t_{s}_{h}"
+                if s >= 2:
+                    g = same.setdefault(row, g)
+                names[s, h] = mark(g)
+                rows[g] = row
+        look_back(first, lambda h: {f"{f}_{s}": names[s, h] for s in range(8)})
+        look_back(second, lambda v: {g: f"{out}_{row[v]}" for g, row in rows.items()})
+
+
+@shared
+def row_totals():
+    e.ctx([([f"SKv_{v}"], {"YC": f"YC_{v}"}, []) for v in range(SKIPS)] + [([], {"YC": "YT_0"}, [])], see={f"SKF_{v}" for v in ROW_STEPS}, tag="rows so far")
+    e.ctx([([f"YT_{a}"], {f"YC_{v}": f"YT_{min(TOT - 1, a + v)}" for v in range(SKIPS)}, []) for a in range(TOT)], tag="rows so far")
+    e.ctx([([], {"VS": move(-v * VM)}, [f"SKv_{v}"]) for v in range(SKIPS)], see={f"SKF_{v}" for v in ROW_STEPS}, tag="next row")
+    e.ctx([([f"YT_{a}"], {"TV": move(a * VM), "PY": f"PY1_{a}"}, []) for a in range(TOT)], tag="total height")
+    e.ctx([([f"RWD_{u}"], {f"PY1_{a}": f"PY2_{min(TOT - 1, a + u)}" for a in range(TOT)}, []) for u in ROW_STEPS], tag="total height")
+    # PYv is offset by NM, so that it is never negative. Each level then names the size its own way.
+    e.ctx([([f"SKF_{h}"], {f"PY2_{a}": [f"PYv_{max(0, min(TOT - 1, a - h + NM))}", mark(f"PYh_{idx((a + h) * VM / 2 + AXIS)}"), mark(f"PYd_{idx((a + h) * VM / 2 - AXIS)}"), mark("PYb")] for a in range(TOT)}, []) for h in ROW_STEPS], tag="centring")
 
 
 def matrix(d):
     """Rows of the matrices at level d, then columns of those one level up."""
     p = d - 1
     # rows: each is lowered by the usual line spacing, or more if it would touch
-    e.ctx([([f"RWH_{v}"], {f"SK_{x}": f"SK1_{x}_{v}" for x in range(5)}, []) for v in range(NM)], tag="row height")
-    e.ctx([([f"RWD_{u}"], {f"SK1_{x}_{v}": f"SKv_{pitch(x, u, v)}" for x in range(5) for v in range(NM)}, []) for u in range(NM)] +
-          [([], {f"SK1_{x}_{v}": f"SKF_{v}" for x in range(5) for v in range(NM)}, [])], see={f"OP_{d}"}, tag="row skip")
-    e.ctx([([f"SKv_{v}"], {"YC": f"YC_{v}"}, []) for v in range(SKIPS)] + [([], {"YC": "YT_0"}, [])], see={f"SKF_{v}" for v in range(NM)}, tag="rows so far")
-    e.ctx([([f"YT_{a}"], {f"YC_{v}": f"YT_{min(TOT - 1, a + v)}" for v in range(SKIPS)}, []) for a in range(TOT)], tag="rows so far")
-    e.ctx([([], {"VS": move(-v * VM)}, [f"SKv_{v}"]) for v in range(SKIPS)], see={f"SKF_{v}" for v in range(NM)}, tag="next row")
-    e.ctx([([f"YT_{a}"], {"TV": move(a * VM), "PY": f"PY1_{a}"}, []) for a in range(TOT)], tag="total height")
-    e.ctx([([f"RWD_{u}"], {f"PY1_{a}": f"PY2_{min(TOT - 1, a + u)}" for a in range(TOT)}, []) for u in range(NM)], tag="total height")
-    # PYv is offset by NM, so that it is never negative
-    mark(f"BX_{p}", *(f"PYt_{v}" for v in range(NSUM)))
-    e.simple({f"PY2_{a}": [f"PY1_{a}", f"PY2_{a}", f"BX_{p}"] for a in range(TOT)}, "centring")
-    e.ctx([([f"SKF_{h}"], {**{f"PY1_{a}": f"PYv_{max(0, min(TOT - 1, a - h + NM))}" for a in range(TOT)}, **{f"PY2_{a}": f"PYt_{min(NSUM - 1, a + h)}" for a in range(TOT)}}, []) for h in range(NM)], tag="centring")
-    e.simple({f"PYt_{v}": [f"HR_{p}_{idx(v * VM / 2 + AXIS)}", f"DR_{p}_{idx(v * VM / 2 - AXIS)}"] for v in range(NSUM)}, "centring")
+    e.ctx([([f"RWH_{v}"], {f"SK_{x}": f"SK1_{x}_{v}" for x in range(5)}, []) for v in ROW_STEPS], tag="row height")
+    e.ctx([([f"RWD_{u}"], {f"SK1_{x}_{v}": f"SKv_{pitch(x, u, v)}" for x in range(5) for v in ROW_STEPS}, []) for u in ROW_STEPS] +
+          [([], {f"SK1_{x}_{v}": f"SKF_{v}" for x in range(5) for v in ROW_STEPS}, [])], see={"OP"}, tag="row skip")
+    row_totals()
+    size = {f"{x}_{v}": f"{y}_{p}_{v}" for x, y in (("PYh", "HR"), ("PYd", "DR")) for v in range(NV) if f"{x}_{v}" in e.kind}
+    e.simple({**size, "PYb": mark(f"BX_{p}")}, "centring")
     e.ctx([([], {"PY0": move(AXIS + (v - NM) * VM // 2)}, [f"PYv_{v}"]) for v in range(TOT)], tag="raise matrix")
     e.simple({f"PYv_{v}": move(-(AXIS + (v - NM) * VM // 2)) for v in range(TOT)}, "lower matrix")
     # columns: compare widths digit by digit from the top, row after row
@@ -1656,34 +1726,59 @@ def matrix(d):
     copy_ahead("Vs", "PO")
 
 
+def registers(d):
+    """Short names for the registers of one level, from measure to boxes done."""
+    return {f"{x}_{d}": x for x in ("OP", "HR0", "DR0")} | \
+        {f"{x}_{d}_{v}": f"{x}_{v}" for x in ("HR", "DR") for v in range(NV)} | \
+        {f"{x}_{d}_{v}": f"{x}_{v}" for x in ("CR", "CE") for v in range(5)} | \
+        {f"r0_{d}_{j}": f"r0_{j}" for j in J} | {f"r_{d}_{j}_{v}": f"r_{j}_{v}" for j in J for v in HEX}
+
+
+totals = {mark(f"{x}_{v}") for x in ("HA", "DA") for v in range(NV)} | {mark(g) for j in J for g in Aany(j)}
+
+
+@shared
+def measure():
+    # running sum of widths, running max of height and depth
+    rs = []
+    for j in J:
+        for a, b in itertools.product(HEX, (0, 1) if j else (0,)):
+            back = [A(j, a)] + [Aany(i) for i in range(j + 1, 3)]
+            for i in range(j):
+                back.append({f"a_{i}_{v}_{b if i == j-1 else k}" for v in HEX for k in (0, 1)})
+            s = a + b
+            rs.append((back, {f"r_{j}_{v}": f"a_{j}_{(v+s) % 16}_{(v+s) // 16}" for v in HEX}, []))
+    rs.append(([], {f"r_{j}_{v}": f"a_{j}_{v}_0" for j in J for v in HEX}, []))
+    rows = {f"{c}_{x}" for c in ("CR", "CE") for x in range(5)}
+    e.ctx(rs, see={"OP"} | rows, tag="sum")
+    for R, X in (("HR", "HA"), ("DR", "DA")):
+        e.ctx([([f"{X}_{a}"], {f"{R}_{v}": f"{X}_{max(a, v)}" for v in range(NV)}, []) for a in range(1, NV)] +
+              [([], {f"{R}_{v}": f"{X}_{v}" for v in range(NV)}, [])], see={"OP", f"{R}0", f"{X}_0"} | rows, tag="max")
+
+
+@shared
+def dimensions():
+    fill(["N", "M", "R", "A", "E", "Q", "H", "X", "CW", "RR", "KW", "BL", "BN"])
+    fill(["U", "RB", "W", "P"])
+    fill(["B", "O"])  # O can follow RB, so it needs its own pass
+    e.ctx([([{f"HA_{v}"} | ({"HR0"} if v == 0 else set())], {f: f"{f}_{v}" for f in ("WH", "NH", "MH", "RH", "AH", "BH", "XH", "OH", "GNH", "GMH")} | {f"RWHr_{x}": f"RWH_{round(max(HV[v], STRUT[x][0]) / VM)}" for x in range(5)}, []) for v in range(NV)], tag="H")
+    e.ctx([([{f"DA_{v}"} | ({"DR0"} if v == 0 else set())], {f: f"{f}_{v}" for f in ("WD", "ND", "MD", "RD", "AD", "BD", "OD", "ODr", "GND", "GMD", "GD")} | {f"RWDr_{x}": f"RWD_{round(max(HV[v], STRUT[x][1]) / VM)}" for x in range(5)}, []) for v in range(NV)], tag="D")
+
+
 for d in reversed(LV):
     p = d - 1
     # after a slanted letter, a superscript drawn second starts further right
     slants = [n for n in range(2, 100) if f"IC_{p}_{n}" in e.kind]
-    hr, dr = {f"HR_{d}_{v}" for v in range(NV)}, {f"DR_{d}_{v}" for v in range(NV)}
-    lone = [f"OP_{d}", hr, dr, hr, dr]
+    lone = [f"OP_{d}", tall(d), deep(d), tall(d), deep(d)]
     bare = {f"c_{d}_{r_}_{s}" for r_ in ["ord", *(f"acc_{a}" for a in [*S.ACCENTS, *S.WIDE])] for s in STY}
     e.ctx([([*lone, *hx, f"IC_{d}_{n}"], {c: [c, mark(f"IC_{p}_{n}")] for c in bare}, []) for n in range(2, 100) if f"IC_{d}_{n}" in e.kind for hx in ([], [mark(f"HX_{d}")])],
           see={mark(f"BX_{d}")}, tag="letter in braces")
     slants = [n for n in range(2, 100) if f"IC_{p}_{n}" in e.kind]
     tuck = lambda n: {f"Pkm_{p}": [kern(-n)] + digits(d, -n), f"Pkp_{p}": [kern(n)] + digits(d, n)}
     e.ctx([([f"IC_{p}_{n}"], tuck(n), []) for n in slants],
-          see={f"HR_{p}_{v}" for v in range(NV)} | {f"OP_{p}"} | {f"c_{d}_{r_}_{s}" for r_ in CROLES if r_ not in ("sup1", "sub1", "hi1", "lo1") for s in STY} - bare, tag="italic correction")
-    # running sum of widths, running max of height and depth
-    rs = []
-    for j in J:
-        for a, b in itertools.product(HEX, (0, 1) if j else (0,)):
-            back = [A(d, j, a)] + [Aany(d, i) for i in range(j + 1, 3)]
-            for i in range(j):
-                back.append({f"a_{d}_{i}_{v}_{b if i == j-1 else k}" for v in HEX for k in (0, 1)})
-            s = a + b
-            rs.append((back, {f"r_{d}_{j}_{v}": f"a_{d}_{j}_{(v+s) % 16}_{(v+s) // 16}" for v in HEX}, []))
-    rs.append(([], {f"r_{d}_{j}_{v}": f"a_{d}_{j}_{v}_0" for j in J for v in HEX}, []))
-    rows = {f"{c}_{d}_{x}" for c in ("CR", "CE") for x in range(5)}
-    e.ctx(rs, see={f"OP_{d}"} | rows, tag=f"sum {d}")
-    for R, X in (("HR", "HA"), ("DR", "DA")):
-        e.ctx([([f"{X}_{d}_{a}"], {f"{R}_{d}_{v}": f"{X}_{d}_{max(a, v)}" for v in range(NV)}, []) for a in range(1, NV)] +
-              [([], {f"{R}_{d}_{v}": f"{X}_{d}_{v}" for v in range(NV)}, [])], see={f"OP_{d}", f"{X}_{d}_0"} | rows, tag=f"max {d}")
+          see=tall(p) | {f"OP_{p}"} | {closed(d, r_, s) for r_ in CROLES if r_ not in ("sup1", "sub1", "hi1", "lo1") for s in STY} - bare, tag="italic correction")
+    e.simple({name: mark(short) for name, short in registers(d).items()}, "measure this level")
+    measure()
 
     # closing braces emit the box's layout program, registers still blank
     m = {}
@@ -1695,12 +1790,12 @@ for d in reversed(LV):
         box = PH("O")
         m[f"c_{d}_ord_{s}"] = box + ["OH", "OD", mark("ICa"), mark("SWa")]
         for r in ("inD", "inT", "inS", "inU"):
-            m[f"c_{d}_{r}_{s}"] = box + ["OH", "OD", bx]
+            m[closed(d, r, s)] = box + ["OH", "OD", bx]
         for x, (*_, after) in TABLES.items():
             m[f"c_{d}_mat_{x}_{s}"] = PH("KW") + box + ([kern(after)] + digits(p, after) if after else [])
         for x, (n, al, *_ ) in MAT.items():
             for k in range(n):
-                m[f"c_{d}_cell_{x}_{k}_{s}"] = PH("CW") + [f"n{k}_{j}" for j in reversed(J)] + [f"w{k}_{j}" for j in reversed(J)] + PH("V") + \
+                m[closed(d, f"cell_{x}_{k}", s)] = PH("CW") + [f"n{k}_{j}" for j in reversed(J)] + [f"w{k}_{j}" for j in reversed(J)] + PH("V") + \
                     {"l": [], "r": PH("Vs"), "c": PH("Vm")}[al(k)] + PH("q") + ["OH", "OD"]
         m[f"c_{d}_lr_{s}"] = box + ["OH", "OD", f"LZ_{own('lr', s)}"]
         m[f"c_{d}_num1_{s}"] = PH("N") + ["NH", "ND"] + PH("Sb") + [f"Vn_{s}", f"Vd_{s}"] + PH("T")
@@ -1756,18 +1851,14 @@ for d in reversed(LV):
             m[f"c_{d}_{r1}_{s}"] = ["TWO", own_, "AH", "AD"] + PH("A") + ["Vx", "Vu", f"{x}_{s}"]
             m[f"c_{d}_{r2}_{s}"] = [own_, "AH", "AD"] + PH("E") + PH("Y") + ["Vx", "Vu"] + un + ss + PH("W") + [f"{x}_{s}"]
     for x in range(5):
-        m[f"CR_{d}_{x}"] = PH("RR") + [f"RWHr_{x}", f"SK_{x}", "YC", f"RWDr_{x}", "VS"]
-        m[f"CE_{d}_{x}"] = PH("RR") + [f"RWHr_{x}", f"SK_{x}", "YC", f"RWDr_{x}", "TV", "PY"]
+        m[f"CR_{x}"] = PH("RR") + [f"RWHr_{x}", f"SK_{x}", "YC", f"RWDr_{x}", "VS"]
+        m[f"CE_{x}"] = PH("RR") + [f"RWHr_{x}", f"SK_{x}", "YC", f"RWDr_{x}", "TV", "PY"]
     m[f"PC_{d}"] = PH("PO")
     for r in [*DENS.values(), "ub", "ob", "ubd", "obd", "rad", "overline", "underline", "xra", "xla", *(f"ar_{a}" for a in S.AROUND)]:
         for s in STY:
             m[f"c_{d}_{r}_{s}"] = [*m[f"c_{d}_{r}_{s}"], bx]
     e.simple(m, "close boxes")
-    fill(d, ["N", "M", "R", "A", "E", "Q", "H", "X", "CW", "RR", "KW", "BL", "BN"])
-    fill(d, ["U", "RB", "W", "P"])
-    fill(d, ["B", "O"])  # O can follow RB, so it needs its own pass
-    e.ctx([([f"HA_{d}_{v}"], {f: f"{f}_{v}" for f in ("WH", "NH", "MH", "RH", "AH", "BH", "XH", "OH", "GNH", "GMH")} | {f"RWHr_{x}": f"RWH_{round(max(HV[v], STRUT[x][0]) / VM)}" for x in range(5)}, []) for v in range(NV)], tag="H")
-    e.ctx([([f"DA_{d}_{v}"], {f: f"{f}_{v}" for f in ("WD", "ND", "MD", "RD", "AD", "BD", "OD", "ODr", "GND", "GMD", "GD")} | {f"RWDr_{x}": f"RWD_{round(max(HV[v], STRUT[x][1]) / VM)}" for x in range(5)}, []) for v in range(NV)], tag="D")
+    dimensions()
 
     matrix(d)
     # --- a brace is at least BRACE wide; it and what it covers are centred on each other
@@ -1812,10 +1903,7 @@ for d in reversed(LV):
     look_back("ND", lambda v: {f"Vn_{s}": move(-rnum(v, s)) for s in range(8)})
     look_ahead("MH", lambda v: {f"Vd_{s}": move(-rden(v, s)) for s in range(8)})
     look_back("MH", lambda v: {f"Vdx_{s}": move(round(rden(v, s)) + round(AXIS * SCALE[s % 4])) for s in range(8)})
-    look_back("NH", lambda v: {f"FH_{s}": f"FHt_{s}_{v}" for s in range(8)})
-    look_back("ND", lambda v: {f"FHt_{s}_{h}": f"OH_{idx(max(rnum(v, s) + HV[h], DTOT[BDL[s - 4]] / 2 + AXIS if s > 3 else 0))}" for s in range(8) for h in range(NV)})
-    look_back("MD", lambda v: {f"FD_{s}": f"FDt_{s}_{v}" for s in range(8)})
-    look_back("MH", lambda v: {f"FDt_{s}_{h}": f"OD_{idx(max(rden(v, s) + HV[h], DTOT[BDL[s - 4]] / 2 - AXIS if s > 3 else 0))}" for s in range(8) for h in range(NV)})
+    fraction_sizes()
 
     # --- one thing over or under another
     G = {k: {f"{k}_{v}" for v in range(NV)} for k in ("GNH", "GMH")}
@@ -1854,13 +1942,13 @@ for d in reversed(LV):
         def use(x): return {f"{x}_{k}": [f"dl_{k}_{i}"] + digits(p, dwidth[k, i]) for k in KINDS.values()}
         rs += [([], use("L"), [Rs, f"LZv_{i}"]), ([], use("R"), [f"LZv_{i}"])]
     e.ctx(rs, see=LR, tag="delimiters")
-    rs = []
-    for a, z in WIDTHS:  # the widest that is not wider than the box
-        for i, (w, g) in reversed(list(enumerate(WIDTHS[a, z]))):
-            lo = w if i else 0
-            rs.append(([anyv("H", 0), anyv("H", 1), {val("H", 2, v) for v in range(1, 16)}], {f"PW_{a}_{z}": g}, []))
-            rs.append(([anyv("H", 0), {val("H", 1, v) for v in HEX if v > lo // 16 or not i}, anyv("H", 2)], {f"PW_{a}_{z}": g}, []))
-            rs.append(([{val("H", 0, v) for v in HEX if v >= lo % 16}, val("H", 1, lo // 16), anyv("H", 2)], {f"PW_{a}_{z}": g}, []))
+    # Every wide accent fits in two digits. Try the widest first.
+    low, mid, high = (anyv("H", j) for j in J)
+    rs = [([low, mid, high - {val("H", 2, 0)}], WIDEST, [])]
+    for w, glyphs in sorted(WIDTHS.items(), reverse=True):
+        rs.append(([low, {val("H", 1, v) for v in HEX if v > w // 16} if w else mid, high], glyphs, []))
+        if w:
+            rs.append(([{val("H", 0, v) for v in HEX if v >= w % 16}, val("H", 1, w // 16), high], glyphs, []))
     e.ctx(rs, tag="wide accents")
     middle = lambda i: (.5 if i == 0 else .7 if i == 1 else 1) * AXIS
     e.simple({f"LZv_{i}": [mark(f"LZh_{i}"), mark(f"LZd_{i}"), bx] for i in range(len(DTOT))}, "delimiter box")
@@ -1872,17 +1960,17 @@ for d in reversed(LV):
     look_back("RH", lambda v: {**{f"Rv_{s}": move(HV[v] + RCLR[s] + RTH[s] / 2) for s in STY},
                                **{f"Rw_{s}": move(-(HV[v] + RCLR[s] + RTH[s] / 2)) for s in STY},
                                **{f"{x}_{s}": f"{y}_{idx(HV[v] + RCLR[s] + 2 * RTH[s])}" for s in STY for x, y in (("OHq", "OHk"),)}})
-    def need(v, s): return v * RSU + RCLR[s] + RTH[s]
-    rs, room = [], []
-    for s in STY:
-        for i in RSTY[s]:
-            tot = RTOT[i]
-            fit = [v for v in range(NRS) if i == len(RTOT) - 1 or need(v, s) <= tot]
-            rs.append(([{f"RS_{v}" for v in fit}], {f"Rz_{s}": f"Rzv_{i}"}, []))
-            for k, vs in itertools.groupby(fit, key=lambda v: min(KROOM - 1, round(max(0, tot - need(v, s)) / 2 / 20))):
-                room.append(([{f"RS_{v}" for v in vs}], {f"Re_{s}": [move(20 * k), f"RE_{k}"]}, [f"Rzv_{i}"]))
-    e.ctx(rs, tag="root size")
-    e.ctx(room, tag="room in the root")
+    def root(v, s):
+        need = v * RSU + RCLR[s] + RTH[s]
+        i = next(i for i in RSTY[s] if i == len(RTOT) - 1 or need <= RTOT[i])
+        return i, min(KROOM - 1, round(max(0, RTOT[i] - need) / 2 / 20))
+    fits = [(v, [root(v, s) for s in STY]) for v in range(NRS)]
+    e.ctx([([{f"RS_{v}" for v in vs}], {f"Rz_{s}": f"Rzv_{i}" for s, i in zip(STY, sizes)}, [])
+           for sizes, vs in groups((v, tuple(i for i, _ in row)) for v, row in fits)], tag="root size")
+    # Re and Rz come together, in the same style, and see the same RS.
+    signs = {f"Rzv_{i}" for i in range(len(RTOT))}
+    e.ctx([([{f"RS_{v}" for v in vs}], {f"Re_{s}": [move(20 * k), f"RE_{k}"] for s, k in zip(STY, rooms)}, [signs])
+           for rooms, vs in groups((v, tuple(k for _, k in row)) for v, row in fits)], tag="room in the root")
     e.ctx([([], {f"Pr_{p}": [kern(rwidth[i])] + digits(p, rwidth[i])}, [f"Rzv_{i}"]) for i in range(len(RTOT))], tag="root indent")
     e.ctx([([f"RE_{k}"], {"Rf": move(-20 * k), **{f"OHk_{v}": f"HR_{p}_{idx(HV[v] + 20 * k)}" for v in range(NV)}, **{f"ODr_{v}": f"DR_{p}_{idx(HV[v] + 20 * k)}" for v in range(NV)}}, [])
            for k in range(KROOM)], tag="room in the root")
@@ -1892,11 +1980,11 @@ for d in reversed(LV):
 
     # --- accents: halve the width, centre, come back
     # over a lone character they follow its slant, and scripts ignore them
-    lone = [f"OP_{d}", {f"HA_{d}_{v}" for v in range(NV)}, {f"HA_{d}_{v}" for v in range(NV)}]
+    lone = ["OP", {"HR0"}, {f"HA_{v}" for v in range(NV)}]
     e.ctx([([*lone, f"IC_{d}_{n}"], {"ICa": [mark(f"HX_{p}"), mark(f"IC_{p}_{n}")]}, []) for n in range(2, 100) if f"IC_{d}_{n}" in e.kind] +
           [([*lone, mark(f"HX_{d}"), f"IC_{d}_{n}"], {"ICa": [f"HX_{p}", f"IC_{p}_{n}"]}, []) for n in range(2, 100) if f"IC_{d}_{n}" in e.kind] +
           [(lone, {"ICa": f"HX_{p}"}, []), ([*lone, f"HX_{d}"], {"ICa": f"HX_{p}"}, []), ([], {"ICa": bx}, [])], see={mark(f"BX_{d}")}, tag="lone character")
-    e.ctx([([{f"IC_{p}_{n}" for n in slants}], {f"IC_{p}_{n}": "nul" for n in slants}, [])], see={f"OP_{p}", f"HX_{p}", *(f"HR_{p}_{v}" for v in range(NV))}, tag="italic correction once")
+    e.ctx([([{f"IC_{p}_{n}" for n in slants}], {f"IC_{p}_{n}": "nul" for n in slants}, [])], see=tall(p) | {f"OP_{p}", f"HX_{p}"}, tag="italic correction once")
     e.ctx([([*lone, f"SW_{d}_{n}"], {"Ska": kern(n), "Skb": kern(-n), "SWa": mark(f"SW_{p}_{n}")}, []) for n in range(-20, 40) if f"SW_{d}_{n}" in e.kind] + [([], dict.fromkeys(("Ska", "Skb", "SWa"), "nul"), [])], tag="skew")
     halve([("H", "Z")])
     copy_back([("Z", "I")])
@@ -1927,22 +2015,23 @@ for d in reversed(LV):
             for c in "ONE":
                 done[f"x{k}_{j}_{v}_{c}"] = "nul"
     done.update({f"F{k}_{j}": "nul" for k in range(KMAX) for j in J if f"F{k}_{j}" in e.kind})
-    done.update({f"{f}_{v}": "nul" for f in ("RWH", "RWD", "SKF") for v in range(NM)})
+    done.update({f"{f}_{v}": "nul" for f in ("RWH", "RWD", "SKF") for v in ROW_STEPS})
     done.update({f"YT_{v}": "nul" for v in range(TOT)} | {f"SKv_{v}": "nul" for v in range(SKIPS)})
     for f in ("WH", "WD", "NH", "ND", "MH", "MD", "RH", "XH", "GNH", "GND", "GMH", "GMD", "GD"):
         done.update({f"{f}_{v}": "nul" for v in range(NV)})
     done.update(dict.fromkeys(("NB", "YB", "TH_40", "TH_34", "TH_28", "TH_24"), "nul"))
     done.update({f"RS_{v}": "nul" for v in range(NRS)} | {f"RE_{k}": "nul" for k in range(KROOM)})
+    done.update(dict.fromkeys(totals | set(registers(d).values()), "nul"))
     e.simple(done, "boxes done")
 
     # --- scripts: shift by the nucleus' height or depth
     e.ctx([([f"CF_{p}_1"], {f"{x}_{p}_{s}": f"{x}_{p}_{s + 4}" for x in ("Pu", "Pl", "Pl2") for s in STY}, [])], see={f"CF_{p}_0"}, tag="cramped scripts")
     e.ctx([([f"{x}_{p}_{s + 4}"], {f"{f}_{s}": f"{f}_{s + 4}" for f in fs_}, []) for s in STY for x, fs_ in (("Pu", ("Pux", "Pux2")), ("Pl", ("Plx", "Plx2")), ("Pl2", ("Plx", "Plx2")))],
           see={g for g in e.kind if g.startswith(("Pu_", "Pl_", "Pl2_"))}, tag="cramped scripts")
-    e.ctx([([f"HR_{p}_{v}", bx], {**{f"Pu_{p}_{s}": PUV[v, s] for s in range(8)}, f"Lu_{p}": LUV[v]}, []) for v in range(NV)] +
+    e.ctx([([{f"HR_{p}_{v}"} | ({f"HR0_{p}"} if v == 0 else set()), bx], {**{f"Pu_{p}_{s}": PUV[v, s] for s in range(8)}, f"Lu_{p}": LUV[v]}, []) for v in range(NV)] +
           [([], {**{f"Pu_{p}_{s}": PUV[0, s] for s in range(8)}, f"Lu_{p}": LUV[0]}, [])], see={f"OP_{p}", mark(f"HX_{p}")}, tag="sup shift")
     e.ctx([([], {f"Pl_{p}_{s}": f"Pl2_{p}_{s}" for s in range(8)}, ["TWO"])], see={"ONE"}, tag="sub of a pair")
-    e.ctx([([f"DR_{p}_{v}", bx], {**{f"Pl_{p}_{s}": PLV[v, s % 4] for s in range(8)}, **{f"Pl2_{p}_{s}": PLV2[v, s % 4] for s in range(8)}, f"Ll_{p}": LLV[v]}, []) for v in range(NV)] +
+    e.ctx([([{f"DR_{p}_{v}"} | ({f"DR0_{p}"} if v == 0 else set()), bx], {**{f"Pl_{p}_{s}": PLV[v, s % 4] for s in range(8)}, **{f"Pl2_{p}_{s}": PLV2[v, s % 4] for s in range(8)}, f"Ll_{p}": LLV[v]}, []) for v in range(NV)] +
           [([], {**{f"Pl_{p}_{s}": PLV[0, s % 4] for s in range(8)}, **{f"Pl2_{p}_{s}": PLV2[0, s % 4] for s in range(8)}, f"Ll_{p}": LLV[0]}, [])], see={f"OP_{p}", f"HX_{p}"}, tag="sub shift")
     place_scripts()
     pu = {n: y for n, y in _remember.items() if n.startswith("PuV")}
@@ -1958,9 +2047,9 @@ for d in reversed(LV):
     slants = [n for n in range(2, 100) if f"IC_{p}_{n}" in e.kind]
     # after a slanted letter a subscript tucks in; in a pair, the second script starts from the other's place
     e.ctx([([f"IC_{p}_{n}"], {f"Pi_{p}": [kern(-n)] + digits(p, -n), **tuck(n)}, []) for n in slants],
-          see={f"HR_{p}_{v}" for v in range(NV)} | {f"OP_{p}"}, tag="italic correction")
-    look_back("AH", lambda v: {f"QH_{s}": f"QHt_0_{v}" for s in STY} | {f"QD_{s}": f"QDn_{v}" for s in STY})
-    look_back("AD", lambda v: {f"QDn_{h}": f"QDt_0_{v}" for h in range(NV)})
+          see=tall(p) | {f"OP_{p}"}, tag="italic correction")
+    look_back("AH", lambda v: {f"QH_{s}": f"QHt_0_{v}" for s in STY} | {f"QD_{s}": "QDn" for s in STY})
+    look_back("AD", lambda v: {"QDn": f"QDt_0_{v}"})
     e.ctx([([n], {f"QHt_0_{h}": f"QHu_0_{idx(HV[h] + y)}" for h in range(NV)}, []) for n, y in pu.items()] +
           [([n], {f"QDt_0_{h}": f"QDu_0_{idx(HV[h] + y)}" for h in range(NV)}, []) for n, y in pl.items()], tag="script box")
     e.ctx([([n], {**{f"QHu_0_{h}": f"QHf_{idx(HV[h] + y)}" for h in range(NV)}, **{f"QDu_0_{h}": f"QDf_{idx(HV[h] + y)}" for h in range(NV)}}, []) for n, y in sorted(px.items(), key=lambda t: t[1] != 0)], tag="script box")
@@ -2012,7 +2101,7 @@ for d in reversed(LV):
     e.ctx([([pl], {n: move(-y) for n, y in px.items()}, []), ([], {n: move(y) for n, y in px.items()}, [])], see=set(pu), tag="extra shifts")
     e.simple(done, "scripts done")
 
-e.simple({g: "nul" for g, k in e.kind.items() if k == 3}, "sweep up")
+e.simple({g: "nul" for g, k in e.kind.items() if k != 1}, "sweep up")
 # Collapse the leftovers with ligatures. That also merges each formula into a
 # single cluster, so carets and selections treat it as one wide character.
 for _ in range(3):
@@ -2036,7 +2125,7 @@ nuls_into_the_piece_before()
 # may be left. Move the spaces of \text into a nul of the piece before them.
 CLOSER = [f"k_{n}" for n in range(-20, 0) if f"k_{n}" in e.kind]  # takes back the slant of a letter before a space
 e.simple({g: [g, "nul"] for g in SHOWN}, "word spaces")
-e.ctx([([to, k], {"nul": "nul"}, []) for to in moved.values() for k in CLOSER] +
+e.ctx([([set(moved.values()), set(CLOSER)], {"nul": "nul"}, [])] +
       [([], {"nul": ["nul", k, to]}, [k, "nul", g]) for g, to in moved.items() for k in CLOSER] +
       [([], {"nul": ["nul", to]}, [g]) for g, to in moved.items()], base=True, tag="word spaces")
 e.ctx([([to], dict.fromkeys([g, *CLOSER], "nul"), []) for g, to in moved.items()] +
@@ -2074,10 +2163,12 @@ def slot(it=(g for g in e.order if e.kind[g] == 3 and g not in outline and g[0] 
 
 
 pad = slot()
-digit = {(j, v): slot() for j in range(5) for v in HEX}
-total = {(j, v, c): slot() for j in range(5) for v in HEX for c in (0, 1)}
-sign = [slot(), slot()]
-FITS, BELOW, OVER = (slot() for _ in range(3))  # the width so far: in range, negative, too big for five digits
+digit = {(j, v): slot() for j in range(4) for v in HEX}
+total = {(j, v, c): slot() for j in range(4) for v in HEX for c in (0, 1)}
+# The highest digit of the width so far, and whether that is in range or negative. OVER: it doesn't fit five digits
+FITS, BELOW = 0, -1
+high = {(v, state): slot() for state in (FITS, BELOW) for v in HEX}
+OVER, EARLY = slot(), slot()  # EARLY: this isn't the end of the formula, or its width is negative
 hung = {g: slot() for g in PIECES}
 
 
@@ -2090,24 +2181,41 @@ def pay(units):
     return [f"pay_{1 << 14}"] * big + [f"pay_{rest}"] * (rest > 0) or [pad]
 
 
-e.simple({g: [hung[g], *(digit[j, x >> 4*j & 15] for j in range(5)), sign[x < 0]] for g, (x, _) in MOVE.items()}, "hang")
-for j in range(5):
-    e.ctx([(([{total[j, p, c] for c in (0, 1)}] if p is not None else []) + ([{total[j - 1, v, carry] for v in HEX}] if j else []),
-            {digit[j, v]: total[(j, *divmod((p or 0) + v + carry, 16)[::-1])] for v in HEX}, [])
-           for p in [*HEX, None] for carry in ((0, 1) if j else (0,))], base=True, tag="add widths")
-STATE = {FITS: 0, BELOW: -1, OVER: None, None: 0}
-e.ctx([([was] * (was is not None) + [{total[4, v, c] for v in HEX}],
-        {sign[neg]: OVER if STATE[was] is None else {0: FITS, -1: BELOW}.get(STATE[was] + c - neg, OVER) for neg in (0, 1)}, [])
-       for was in STATE for c in (0, 1)], base=True, tag="width in range")
-e.reverse([({FITS: OVER, BELOW: OVER}, [OVER])], base=True, tag="width in range")
-for j in range(5):
-    keep = {total[j, v, c]: digit[j, v] for v in HEX for c in (0, 1)}
-    drop = dict.fromkeys(keep, pad)
-    e.ctx([([], drop, [{BELOW, OVER}]), ([], drop, [set(keep)]), ([], keep, [])], base=True, tag="last width")
-e.simple({digit[j, v]: pay(v << 4*j) for j in range(5) for v in HEX}, "pay")
-e.simple({FITS: pad, BELOW: pad}, "pay")
-# A formula that is too wide to add up goes back to moving the pen.
-e.liga({(pad,) * 5 + (OVER,): OVER, (pad,) * 6: pad}, "tidy")
+assert all(abs(x) < 1 << 19 for x, _ in MOVE.values())  # so the highest bit of the highest digit is the sign
+alone = {v: high[v, FITS - (v >> 3)] for v in HEX}  # the highest digit of one piece
+# CoreText puts these glyphs in place of deleted letters if there are enough, and Safari makes a
+# blank that takes the place of a space as wide as a space. One glyph more makes that rare.
+e.simple({g: [hung[g], *(total[j, x >> 4*j & 15, 0] for j in range(4)), alone[x >> 16 & 15], pad] for g, (x, _) in MOVE.items()}, "hang")
+e.liga({(g, pad): g for g in alone.values()}, "hang")
+# A piece adds the widths before it to its own. The first one has nothing to add.
+for j in range(4):
+    e.ctx([([{total[j, p, c] for c in (0, 1)}] + ([{total[j - 1, v, carry] for v in HEX}] if j else []),
+            {total[j, v, 0]: total[(j, *divmod(p + v + carry, 16)[::-1])] if p or carry else None for v in HEX}, [])
+           for p in HEX for carry in ((0, 1) if j else (0,))], base=True, tag="add widths")
+
+
+def highest(so_far, v, carry):
+    if so_far == OVER:
+        return OVER
+    p, state = so_far
+    c, v_ = divmod(p + v + carry, 16)
+    return high.get((v_, state + c - (v >> 3)), OVER)
+
+
+e.ctx([([g, {total[3, v, carry] for v in HEX}], {alone[v]: highest(so_far, v, carry) if so_far != (0, FITS) or carry else None for v in HEX}, []) for carry in (0, 1)
+       for so_far, g in [*high.items(), (OVER, OVER)]], base=True, tag="add widths")
+# If a width doesn't fit, the whole formula goes back to moving the pen.
+e.reverse([(dict.fromkeys(high.values(), OVER), [OVER])], base=True, tag="width in range")
+# Only the last width counts. Windows doesn't run the lookup above, so do this in order.
+ends = {high[v, FITS] for v in HEX}
+e.ctx([([], dict.fromkeys(high.values(), EARLY), [{total[0, v, c] for v in HEX for c in (0, 1)}]), ([], {high[v, BELOW]: EARLY for v in HEX}, [])], base=True, tag="last width")
+for j in (3, 2, 1, 0):
+    e.ctx([([], {total[j, v, c]: digit[j, v] for v in HEX for c in (0, 1)}, [ends if j == 3 else {digit[j + 1, v] for v in HEX}])], base=True,
+          see={OVER, EARLY, *(total[j + 1, v, c] for v in HEX for c in (0, 1) if j < 3)}, tag="last width")
+wide = {v: total[0, v, 0] for v in HEX if v}  # the highest digit takes many glyphs: with a pad after it, none is in the place of a space
+e.simple({**{digit[j, v]: pay(v << 4*j) for j, v in digit}, **{high[v, FITS]: [wide.get(v, pad), pad] for v in HEX}, **dict.fromkeys(total.values(), pad)}, "pay")
+e.simple({g: pay(v << 16) for v, g in wide.items()}, "pay")
+e.liga({(pad,) * 4 + (OVER,): OVER, (pad,) * 4 + (EARLY,): pad, (pad,) * 6: pad}, "tidy")
 e.liga({(hung[g], OVER): g for g in PIECES}, "too wide")
 
 
@@ -2158,37 +2266,187 @@ def gpos(font):
 def share_outlines(subrs, charstrings):
     """Keep one copy of each outline that several glyphs draw."""
     same = {}
-    for c in charstrings:
-        same.setdefault(tuple(c.program[1:-1]), []).append(c)  # without the width and endchar
+    for g, c in charstrings.items():
+        wide = 1 if advance.get(g) else 0
+        same.setdefault(tuple(c.program[wide:-1]), []).append((c, wide))  # without the width and endchar
     shared = [(body, cs) for body, cs in same.items() if len(cs) > 1 and len(body) > 8]
     bias = calcSubrBias(shared)
     for i, (body, cs) in enumerate(shared):
         subrs.append(T2CharString(program=[*body, "return"], globalSubrs=subrs))
-        for c in cs:
-            c.program[1:-1] = [i - bias, "callgsubr"]
+        for c, wide in cs:
+            c.program[wide:-1] = [i - bias, "callgsubr"]
+
+
+def order_glyphs(e, outline, slots):
+    """Choose the glyph ids.
+
+    Two glyph cache bugs in shipped HarfBuzz versions limit the order. 12: ligature
+    lookups confuse ids that are 32768 apart, so visible glyphs come before that,
+    as nothing else is left when the final merge runs. 14: contextual lookups skip
+    ids 32512-32767, so heading letters go there, as no contextual rule replaces
+    them.
+
+    HarfBuzz also skips a lookup when no glyph id of the text can be in it, going
+    by a few bits of the id. So all text glyphs (TEXT and the ligatures) come first,
+    and the macro machine and the marks that several lookups take stay out of the
+    ids with the same low 12 bits as theirs. Glyphs that are numbered in their
+    names get consecutive ids, which makes coverages and substitutions small.
+    """
+    TEXT_SET = set(TEXT) | {0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04}
+    quiet = [g for g in e.order if g.startswith(("h0_", "h1_"))][:256]
+    parked, reused = set(quiet), set(slots)
+
+    # how many lookups take each glyph, counting repeats
+    nin = collections.Counter()
+    for x in e.main:
+        k, p, m, t_ = e.main[x[1]] if x[0] == "same" else x
+        if t_ == "sweep up":  # takes every mark, whatever its use
+            continue
+        gs = p if k == "simple" else {q[0] for q in p} if k == "liga" else set().union(*(r[1] for r in p))
+        for g in gs:
+            nin[g] += 1
+
+    # A family is what differs in one number: HR_1_42 is number 42 of HR_1_. In
+    # a_d_j_v_c and Xb_j_v_c that number is the digit v, not the carry c after it
+    re_carry = re.compile(r'^([A-Za-z]+_(?:\d+_)?\d+)_(\d+)_([01])$')
+    re_tail = re.compile(r'^(.*?)(\d+)$')
+    def fam_key(g):
+        m = re_carry.match(g)
+        if m:
+            return (m.group(1) + "_c" + m.group(3), int(m.group(2)), g)
+        m = re_tail.match(g)
+        if m:
+            return (m.group(1), int(m.group(2)), g)
+        return (g, -1, g)
+
+    text_t = sorted([g for g in e.order if g.startswith("t_") and int(g[2:], 16) in TEXT_SET and g not in parked])
+    text_set = set(text_t)
+    # the whole blocks of 64 ids that .notdef and the text glyphs take
+    TXT_LIM = ((len(text_t) + 1 + 63) // 64) * 64
+    other_bases = [g for g in e.order if e.kind[g] == 1 and g != ".notdef" and g not in parked and g not in text_set]
+    # visible glyphs, then the other bases, then the macro machine's ("z"), each by family
+    vis_bases = sorted([g for g in other_bases if g[0] != "z" and outline.get(g)], key=fam_key)
+    nonvis_bases = sorted([g for g in other_bases if g[0] != "z" and not outline.get(g)], key=fam_key)
+    z_bases = sorted([g for g in other_bases if g[0] == "z"], key=fam_key)
+
+    marks = [g for g in e.order if e.kind[g] != 1 and g not in parked and g not in reused]
+    fams = collections.defaultdict(list)
+    # The macro machine's marks: HarfBuzz looks a mark up in one step if the marks that a
+    # lookup sees span at most 512 ids. So first what the copying of letters sees, then
+    # everything but the letters, and then each family of letters.
+    copied = frozenset().union(*(m for _, _, m, t_ in e.nested if t_ == "macros"))
+    assert len(copied) <= 512
+    size = collections.Counter(g.split("_")[0] for g in marks if g[0] == "z")
+    for i, g in enumerate(marks):
+        head = g.split("_")[0]
+        if g[0] != "z":
+            fk = fam_key(g)
+        elif g in copied:
+            fk = ("z copied", i)
+        else:
+            fk = (f"z {head}" if size[head] > 50 and g not in ("zm_o", "zm_c") else "z rest", i)
+        fams[fk[0]].append((fk[1], g))
+    hot_fams, cold_fams = [], []
+    for fn in sorted(fams):
+        gs = [g for _, g in sorted(fams[fn])]
+        # a cold family may share the bits of the text: no macro glyph, none that two lookups take
+        if all(g[0] != "z" and nin[g] <= 1 for g in gs):
+            cold_fams.append(gs)
+        else:
+            hot_fams.append(gs)
+    cold_pool = [g for gs in cold_fams for g in gs]
+    hot_fams.sort(key=lambda gs: (gs[0][0] == "z", -len(gs), gs[0]))
+
+    total = len(e.order)
+    assert len(quiet) == 256 and total >= 32768
+    res = [None] * total
+    res[0] = ".notdef"
+    for i, g in enumerate(text_t, 1):
+        res[i] = g
+    res[32512:32512 + 256] = quiet
+
+    def next_free(pos):
+        while pos < total and res[pos] is not None:
+            pos += 1
+        return pos
+
+    pos = next_free(1 + len(text_t))
+    for g in vis_bases + nonvis_bases:
+        pos = next_free(pos)
+        res[pos] = g
+        pos += 1
+    # then the marks that end up as pieces of the formula, in order for the lookups that add their widths
+    for g in slots:
+        pos = next_free(pos)
+        res[pos] = g
+        pos += 1
+    assert pos < 32512, f"visible glyphs overflowed 32512: {pos}"
+
+    # macro bases, with cold marks in the places they may not take
+    for g in z_bases:
+        while True:
+            pos = next_free(pos)
+            if pos % 4096 >= TXT_LIM:
+                break
+            if cold_pool:
+                res[pos] = cold_pool.pop()
+                pos += 1
+            else:
+                break
+        res[pos] = g
+        pos += 1
+
+    # hot families whole, outside the bits of the text and 32512-32767
+    def can_fit_hot(start, length):
+        if start + length > total:
+            return False
+        for k in range(start, start + length):
+            if res[k] is not None or (k % 4096 < TXT_LIM):
+                return False
+        return True
+
+    for gs in hot_fams:
+        L = len(gs)
+        placed = False
+        for scan_start in (pos, TXT_LIM):
+            p = scan_start
+            while p + L <= total:
+                if res[p] is not None:
+                    p += 1
+                elif p % 4096 < TXT_LIM:
+                    p += TXT_LIM - (p % 4096)
+                elif p < 32512 + 256 and p + L > 32512:
+                    p = 32512 + 256
+                elif can_fit_hot(p, L):
+                    for j, g in enumerate(gs):
+                        res[p + j] = g
+                    if scan_start == pos:
+                        pos = p + L
+                    placed = True
+                    break
+                else:
+                    for k in range(p, p + L):
+                        if res[k] is not None or (k % 4096 < TXT_LIM):
+                            p = k + 1
+                            break
+            if placed:
+                break
+        if not placed:
+            cold_pool.extend(gs)
+
+    # cold marks fill what is left
+    p = 0
+    for g in cold_pool:
+        p = next_free(p)
+        res[p] = g
+        p += 1
+    assert None not in res and len(res) == total and res[32512] == quiet[0]
+    e.order = res
 
 
 def main(out="dist/texfont"):
     t0 = time.time()
-    # Two glyph cache bugs in shipped HarfBuzz versions decide the glyph order.
-    # 12: ligature lookups confuse ids that are 32768 apart. Visible glyphs come
-    # first, as nothing else is left when the final merge runs.
-    # 14: contextual lookups skip ids 32512-32767. Heading letters go there, as
-    # no contextual rule replaces them.
-    quiet = [g for g in e.order if g.startswith(("h0_", "h1_"))][:256]
-    parked, reused = set(quiet), set(slots)
-    e.order = [g for g in sorted(e.order, key=lambda g: (g != ".notdef", e.kind[g] == 3)) if g not in parked]
-    e.order[32512:32512] = quiet
-    # HarfBuzz skips a lookup when no glyph id of the text can be in it, going by
-    # a few bits of the id. Keep the macro machine clear of the letters' bits.
-    like_text = lambda i: 128 <= i % 4096 < 240
-    spare = {k: [i for i, g in enumerate(e.order) if e.kind[g] == k and g[0] != "z" and not outline.get(g) and g not in parked and g not in reused and g != ".notdef" and not like_text(i)] for k in (1, 3)}
-    for i, g in enumerate(e.order):
-        if g[0] == "z" and like_text(i):
-            j = spare[e.kind[g]].pop()
-            e.order[i], e.order[j] = e.order[j], g
-    assert len(quiet) == 256 and e.order[32512] == quiet[0]
-    assert max(map(e.order.index, slots)) < 32512
+    order_glyphs(e, outline, slots)
     ink = outline | {hung[g]: outline[g] for g in PIECES}
     fb = FontBuilder(1000, isTTF=False)
     fb.setupGlyphOrder(e.order)
@@ -2196,7 +2454,7 @@ def main(out="dist/texfont"):
     cs, metricsH = {}, {}
     for g in e.order:
         w = advance.get(g, 0) if g != ".notdef" else 500
-        pen = T2CharStringPen(w, None)
+        pen = T2CharStringPen(w or None, None)  # CFF defaults to zero width
         for part in ink.get(g, []):
             if part[0] == "rect":
                 _, x0, y0, x1, y1 = part
@@ -2207,7 +2465,7 @@ def main(out="dist/texfont"):
         cs[g] = pen.getCharString()
         metricsH[g] = (w, 0)
     fb.setupCFF("TexFont-Regular", {"FullName": "TexFont"}, cs, {})
-    share_outlines(fb.font["CFF "].cff.GlobalSubrs, cs.values())
+    share_outlines(fb.font["CFF "].cff.GlobalSubrs, cs)
     fb.setupHorizontalMetrics(metricsH)
     fb.setupHorizontalHeader(ascent=1050, descent=-550)
     fb.setupNameTable({"familyName": "TexFont", "styleName": "Regular", "psName": "TexFont-Regular", "fullName": "TexFont",
@@ -2224,16 +2482,17 @@ def main(out="dist/texfont"):
     gsub, gdef = e.build(["ccmp"])
     fb.font["GSUB"], fb.font["GDEF"] = gsub, gdef
     fb.font["GPOS"] = gpos(fb.font)
-    print(f"{len(e.order)} glyphs, {len(e.main)} + {len(e.pools)} lookups, {sum(len(p) for k, p, _, _ in e.main if k in ('ctx', 'base'))} rules, {time.time()-t0:.1f}s", flush=True)
+    print(f"{len(e.order)} glyphs, {len(e.main)} lookups, {sum(len(p) for k, p, _, _ in e.main + e.nested if k in FLAGS)} rules, {time.time()-t0:.1f}s", flush=True)
     fb.save(out + ".otf")
+    # with longer blocks to choose codes for, Brotli makes it 2% smaller
+    woff2.brotli.compress = functools.partial(woff2.brotli.compress, lgblock=24)
     fb.font.flavor = "woff2"
     fb.save(out + ".woff2")
     import os
     # what each glyph is made of, for compare.py
-    import json
     json.dump({g: [[p[0], p[1], round(p[2][3], 3), p[2][4], p[2][5], round(p[2][0], 3)] if p[0] != "rect" else ["rect", *p[1:]] for p in ps] for g, ps in outline.items() if ps}, open("dist/glyphs.json", "w"))
     # and what each reused glyph stands for, for shape.py and trace.py
-    names = {pad: "pad"} | {h: g for g, h in hung.items()} | {g: f"w_{j}_{v}" for (j, v), g in digit.items()} | {g: f"s_{j}_{v}_{c}" for (j, v, c), g in total.items()}
+    names = {pad: "pad"} | {h: g for g, h in hung.items()} | {g: f"w_{j}_{v}" for (j, v), g in digit.items()} | {g: f"s_{j}_{v}_{c}" for (j, v, c), g in total.items()} | {g: f"s_4_{v}_{-state}" for (v, state), g in high.items()} | {OVER: "over", EARLY: "early"}
     json.dump(names, open("dist/pieces.json", "w"))
     print({x: os.path.getsize(out + x) for x in (".otf", ".woff2")}, f"{time.time()-t0:.1f}s")
 

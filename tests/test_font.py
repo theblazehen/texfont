@@ -190,6 +190,18 @@ def macros():
     return bad
 
 
+def budget():
+    """HarfBuzz gives up on a line that takes too much work, and charges long
+    distances. This one takes 94% of what it allows."""
+    s = r"\def\b#1{" + "#1" * 40 + "}$" + r"\b{{\begin{aligned}x&y\end{aligned}}}" * 4 + "$xxx"
+    try:
+        got = shape(s)[3]
+    except MemoryError:
+        got = "out of budget"
+    print("budget:", "ok" if got == 2579 else f"BAD, {got}")
+    return got != 2579
+
+
 def speed():
     for n in (1, 10, 40):
         s = r"Consider $x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}$ and $\sum_{i=0}^n x_i^2$ in this line. " * n
@@ -199,4 +211,4 @@ def speed():
 
 
 if __name__ == "__main__":
-    raise SystemExit(bool(sum([measured_width(), typing(), plain(), macros(), speed() or 0])))
+    raise SystemExit(bool(sum([measured_width(), typing(), plain(), macros(), budget(), speed() or 0])))
