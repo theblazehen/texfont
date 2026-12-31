@@ -45,7 +45,7 @@ Press Backspace after a formula and its source comes back, so you can edit it an
 
 ## How it works
 
-Fonts can carry rules for replacing and moving glyphs. They exist so that `fi` can become a ligature and Arabic letters can join up. TexFont has about 111,000 of them, and together they lay out math:
+Fonts can carry rules for replacing and moving glyphs. They exist so that `fi` can become a ligature and Arabic letters can join up. TexFont has about 138,000 of them, and together they lay out math:
 
 1. **Read.** Ligature rules turn `\frac` into one glyph. Contextual rules match up the braces, up to 7 deep, and only accept a formula that is complete.
 2. **Measure.** Every piece carries its width as digits, in base 16. The digits are invisible glyphs.
@@ -65,7 +65,7 @@ Macros run before all that, as their own little machine: `\newcommand` stores th
 - **Size.** The OTF is 7.5 MB, and the WOFF2 is 1.35 MB.
 - **Screen readers read the source.** They say "dollar backslash frac" instead of the math. On pages that people read, supply MathML as well, or use MathML, MathJax or KaTeX instead.
 - **Safari needs help from the page.** It measures a line by its source, so it can break a formula that would fit, and it widens spaces inside math. In your own pages, set `white-space: pre` on the text box and start each line with the invisible character U+FE0E.
-- **It depends on the app.** I've tested Chromium, Firefox, Safari 27 and Pango, the text library in GTK apps such as Geany. People report that TextEdit and LibreOffice work too. On Windows, formulas come out right in WPF apps, while RichEdit text boxes show the source. I haven't tested Notepad and Word themselves. If you try another app, please [open an issue](https://github.com/theblazehen/texfont/issues) and say what happened.
+- **It depends on the app.** I've tested Chromium, Firefox, Safari 27 and Pango, the text library in GTK apps such as Geany. People report that TextEdit and LibreOffice work too. On Windows, formulas come out right in WPF apps, while RichEdit text boxes show the source. Apps that use the text layout of DirectWrite show most formulas, but some, such as `$C_1,C_2,C_3$`, still come out as source. I haven't tested Notepad and Word themselves. If you try another app, please [open an issue](https://github.com/theblazehen/texfont/issues) and say what happened.
 
 ## Build it
 

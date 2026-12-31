@@ -666,6 +666,9 @@ for n, (k, names) in enumerate(kinds.items()):
     e.ctx([([cmds], {LB: f"key{n}_in"}, []), ([inside], {**key, RB: f"key{n}_out"}, [])], base=True, tag="keys")
     if k == "gone":
         e.reverse([({g: "gone" for g in inside}, [{f"key{n}_out", "gone"}])], base=True, tag="keys")
+        # DirectWrite doesn't run reverse lookups. This does the same, and finds nothing left in HarfBuzz.
+        e.ctx([([], {g: "gone" for g in inside}, [inside] * i + [{f"key{n}_out", "gone"}]) for i in range(16)], base=True, tag="keys")
+        e.again(len(e.main) - 1)
         e.ctx([([], {c: "gone" for c in cmds}, ["gone"])], base=True, tag="keys")
         e.simple({**{g: src for src, g in key.items()}, f"key{n}_in": LB, f"key{n}_out": "nul", "gone": "nul"}, "keys")
     else:
@@ -1715,6 +1718,20 @@ def matrix(d):
         W = [{f"w{k}_{j}_{v}" for v in HEX} for j in J]
         after = {0: [W[2], W[1]], 1: [W[0], W[2]], 2: [W[1], W[0]]}
         e.reverse([({f"w{k}_{j}": f"w{k}_{j}_{v}"}, after[j] + [f"w{k}_{j}_{v}"]) for j in J for v in HEX], tag=f"tell column {k}")
+        # DirectWrite doesn't run reverse lookups. This does the same, and finds nothing left in HarfBuzz.
+        # It skips up to 8 cells of the column. More would be larger: a rule for each digit and value.
+        tell = []
+        for j in J:
+            for m in range(9):
+                # the digits after j may have their value by now, in this cell and in those skipped
+                wide = lambda i: {f"w{k}_{i}", *W[i]} if (j == 2 and i < 2) or (j == 1 and i == 0) else {f"w{k}_{i}"}
+                rest = [wide(i) for i in range(j - 1, -1, -1)]
+                skip = [wide(i) for _ in range(m) for i in reversed(J)]
+                back = [{f"w{k}_1", *W[1]}] if j == 0 else []
+                for v in HEX:
+                    upto = [W[i] for i in range(2, j, -1)] + [{f"w{k}_{j}_{v}"}]
+                    tell.append((back, {f"w{k}_{j}": f"w{k}_{j}_{v}"}, rest + skip + upto))
+        e.ctx(tell, tag=f"tell column {k}")
     wany = [{f"w{k}_{j}_{v}" for k in range(KMAX) for v in HEX} for j in J]
     raw = {f"F{k}_{j}" for k in range(KMAX) for j in J}
     e.ctx([([{f"w{k}_{j}_{v}" for k in range(KMAX)}] + [wany[i] for i in reversed(range(j))], {f"{f}_{j}": val(f, j, v) for f in ("V", "q")}, [])
@@ -1935,6 +1952,10 @@ for d in reversed(LV):
                             {f"OD_{h}" for h in range(NV) if last or HV[h] + ax <= lim + 4}], {f"LZ_{s}": f"LZv_{i}"}, []))
     e.ctx(rs, tag="delimiter size")
     e.reverse([({f"Mi_{d}_{k}": f"dl_{k}_{i}" for k in KINDS.values() if f"Mi_{d}_{k}" in e.kind}, [f"LZv_{i}"]) for i in range(len(DTOT))], tag="middle delimiters")
+    # DirectWrite doesn't run reverse lookups. This does the same, and finds nothing left in HarfBuzz.
+    mids = {g for g in e.kind if g.startswith("Mi_")}
+    e.ctx([([], {f"Mi_{d}_{k}": f"dl_{k}_{i}" for k in KINDS.values() if f"Mi_{d}_{k}" in e.kind}, [mids] * skip + [{f"LZv_{i}"}])
+           for skip in range(3) for i in range(len(DTOT))], tag="middle delimiters")
     LR = {f"{x}_{k}" for x in "LR" for k in KINDS.values()}
     Rs = {f"R_{k}" for k in KINDS.values()}
     rs = []
@@ -2185,7 +2206,10 @@ assert all(abs(x) < 1 << 19 for x, _ in MOVE.values())  # so the highest bit of 
 alone = {v: high[v, FITS - (v >> 3)] for v in HEX}  # the highest digit of one piece
 # CoreText puts these glyphs in place of deleted letters if there are enough, and Safari makes a
 # blank that takes the place of a space as wide as a space. One glyph more makes that rare.
-e.simple({g: [hung[g], *(total[j, x >> 4*j & 15, 0] for j in range(4)), alone[x >> 16 & 15], pad] for g, (x, _) in MOVE.items()}, "hang")
+# Windows gives up on a line that gets much longer than its text, so blanks that only move up or down
+# go without. After the last piece with a width they come after what it pays, where nothing is drawn.
+upright = {hung[g]: g for g, (x, _) in MOVE.items() if not x and not outline.get(g)}
+e.simple({g: [hung[g], *(total[j, x >> 4*j & 15, 0] for j in range(4)), alone[x >> 16 & 15], pad] if hung[g] not in upright else hung[g] for g, (x, _) in MOVE.items()}, "hang")
 e.liga({(g, pad): g for g in alone.values()}, "hang")
 # A piece adds the widths before it to its own. The first one has nothing to add.
 for j in range(4):
@@ -2216,7 +2240,9 @@ wide = {v: total[0, v, 0] for v in HEX if v}  # the highest digit takes many gly
 e.simple({**{digit[j, v]: pay(v << 4*j) for j, v in digit}, **{high[v, FITS]: [wide.get(v, pad), pad] for v in HEX}, **dict.fromkeys(total.values(), pad)}, "pay")
 e.simple({g: pay(v << 16) for v, g in wide.items()}, "pay")
 e.liga({(pad,) * 4 + (OVER,): OVER, (pad,) * 4 + (EARLY,): pad, (pad,) * 6: pad}, "tidy")
-e.liga({(hung[g], OVER): g for g in PIECES}, "too wide")
+e.reverse([(upright, [{OVER, *upright.values()}])], base=True, tag="too wide")
+e.ctx([([{OVER, *upright.values()}], upright, []), *[([], upright, [set(upright)] * n + [OVER]) for n in range(4)]], base=True, tag="too wide")
+e.liga({(hung[g], OVER): g for g in PIECES if hung[g] not in upright}, "too wide")
 
 
 # =============================================================================
@@ -2417,6 +2443,9 @@ def order_glyphs(e, outline, slots):
                     p += TXT_LIM - (p % 4096)
                 elif p < 32512 + 256 and p + L > 32512:
                     p = 32512 + 256
+                elif gs[0] in copied and p // 512 < (p + L - 1) // 512:
+                    # that one step also needs them in one block of 512 ids
+                    p = ((p // 512) + 1) * 512
                 elif can_fit_hot(p, L):
                     for j, g in enumerate(gs):
                         res[p + j] = g

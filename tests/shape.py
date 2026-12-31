@@ -14,14 +14,19 @@ def shape(s):
     t = time.perf_counter()
     hb.shape(font, b, {})
     dt = time.perf_counter() - t
-    x, end, out = 0, 0, []
+    x, end, out, paid = 0, 0, [], False
     for i, p in zip(b.glyph_infos, b.glyph_positions):
         n = font.glyph_to_string(i.codepoint)
         n = pieces.get(n, n)
         if n.startswith(("g", "t_", "dl_", "rad", "acc", "bar", "h", ".")) or n[:4] in ("tbf_", "tit_"):
             out.append((n, x + p.x_offset, p.y_offset))
-        if n != "pad" and not n.startswith("pay_"):  # where the pen is left
-            end = p.y_offset + (int(n[2:]) if n.startswith("v_") else 0)
+        # where the pen is left: moves after the width is paid no longer hang from the formula
+        if n.startswith("pay_"):
+            paid = True
+        elif paid and n.startswith("v_"):
+            end += int(n[2:])
+        elif n != "pad" and not (paid and n == "nul"):
+            end, paid = p.y_offset + (int(n[2:]) if n.startswith("v_") else 0), False
         x += p.x_advance
     return out, x, end, len(b.glyph_infos), dt
 

@@ -198,8 +198,8 @@ def budget():
         got = shape(s)[3]
     except MemoryError:
         got = "out of budget"
-    print("budget:", "ok" if got == 2579 else f"BAD, {got}")
-    return got != 2579
+    print("budget:", "ok" if got == 2258 else f"BAD, {got}")
+    return got != 2258
 
 
 def speed():

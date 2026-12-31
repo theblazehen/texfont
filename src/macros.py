@@ -177,6 +177,9 @@ def install(e, chars, others, t, phases=10, name=14, body=96, nargs=4, arg=48, d
     loop([adv, cmp_], name)
     found = vals(k) | vals(K)
     step(lambda: e.reverse([({g[x]: k[x] for x in LX} | {c1: SITE}, [found])], base=True, see=text | taken, tag="macros"))
+    # DirectWrite doesn't run reverse lookups. This does the same, and finds nothing left in HarfBuzz.
+    step(lambda: e.ctx([([], {c1: SITE}, [vals(g)] * i + [found]) for i in range(name)] + [([{SITE} | vals(k)], {g[x]: k[x] for x in LX}, [])],
+                       base=True, see=text | taken, tag="macros"))
     letters = {f[x]: m[x] for f in (Nn, G, Gq, g, d) for x in LX}
     step(e.simple, {**letters, c1: bs, c2: bs, BOa: BOs}, "macros")
     step(ctx, [([na[j]], {SITE: site[j]}, []) for j in N] + [([NBa], {SITE: site[0]}, [])])
