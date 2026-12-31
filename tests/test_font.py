@@ -1,4 +1,5 @@
 """Randomised checks of the built font through HarfBuzz."""
+import os
 import random
 import re
 from shape import shape, font
@@ -199,8 +200,9 @@ def budget():
         got = shape(s)[3]
     except MemoryError:
         got = "out of budget"
-    print("budget:", "ok" if got == 2258 else f"BAD, {got}")
-    return got != 2258
+    want = 2257 if os.environ.get("TEXFONT") == "sans" else 2258  # glyphs
+    print("budget:", "ok" if got == want else f"BAD, {got}")
+    return got != want
 
 
 def speed():

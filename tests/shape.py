@@ -1,10 +1,13 @@
 """Shape strings and print what the font draws: glyph @ x,y. For debugging."""
+import os
 import json, sys, time
 import uharfbuzz as hb
 
-face = hb.Face(hb.Blob.from_file_path("dist/texfont.otf"))
+SANS = "-sans" * (os.environ.get("TEXFONT") == "sans")
+
+face = hb.Face(hb.Blob.from_file_path(f"dist/texfont{SANS}.otf"))
 font = hb.Font(face)
-pieces = json.load(open("dist/pieces.json"))
+pieces = json.load(open(f"dist/pieces{SANS}.json"))
 
 
 def shape(s):

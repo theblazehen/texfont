@@ -1,7 +1,10 @@
 """trace.py [regex] < in.txt: the glyph buffer after every lookup that changes it."""
+import os
 import json, re, sys
 import uharfbuzz as hb
-face = hb.Face(hb.Blob.from_file_path("dist/texfont.otf")); font = hb.Font(face); pieces = json.load(open("dist/pieces.json"))
+
+SANS = "-sans" * (os.environ.get("TEXFONT") == "sans")
+face = hb.Face(hb.Blob.from_file_path(f"dist/texfont{SANS}.otf")); font = hb.Font(face); pieces = json.load(open(f"dist/pieces{SANS}.json"))
 b = hb.Buffer(); b.add_str(open("in.txt").read()); b.guess_segment_properties()
 last, stage, pat = [None], [0], re.compile(sys.argv[1] if len(sys.argv) > 1 else ".")
 

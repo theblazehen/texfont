@@ -11,6 +11,19 @@ sources = ["src/*", "sources/**/*.otf"]
 outputs = ["dist/texfont.otf", "dist/texfont.woff2"]
 run = "mkdir -p dist && uv run src/build.py"
 
+[tasks.build-sans]
+description = "Build dist/texfont-sans.otf and dist/texfont-sans.woff2"
+sources = ["src/*", "sources/**/*.otf"]
+outputs = ["dist/texfont-sans.otf", "dist/texfont-sans.woff2"]
+env = { TEXFONT = "sans" }
+run = "mkdir -p dist && uv run src/build.py"
+
+[tasks.test-sans]
+description = "The same tests for the sans font"
+depends = ["build-sans"]
+env = { TEXFONT = "sans" }
+run = "uv run tests/test_font.py"
+
 [tasks.test]
 description = "Layout, typing and macro tests"
 depends = ["build"]
@@ -28,8 +41,8 @@ run = ["mkdir -p dist/shots", "uv run --with playwright tests/test_typing.py"]
 
 [tasks.site]
 description = "Assemble the site in _site/"
-depends = ["build"]
-run = "rm -rf _site && cp -r site _site && cp dist/texfont.otf dist/texfont.woff2 _site/"
+depends = ["build", "build-sans"]
+run = "rm -rf _site && cp -r site _site && cp dist/texfont.otf dist/texfont.woff2 dist/texfont-sans.otf dist/texfont-sans.woff2 _site/"
 
 [tasks.serve]
 description = "Serve the site at http://127.0.0.1:8792/"

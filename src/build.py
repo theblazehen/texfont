@@ -4,9 +4,9 @@ import collections
 import functools
 import itertools
 import json
+import os
 import re
 import string
-import sys
 import time
 import unicodedata
 
@@ -14,7 +14,9 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.misc.transform import Transform
 from fontTools.otlLib import builder as ob
 from fontTools.misc.psCharStrings import T2CharString, calcSubrBias
+from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.reverseContourPen import ReverseContourPen
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont, newTable, woff2
@@ -51,8 +53,10 @@ def heights(n):
 HV = heights(136)
 NV = len(HV)
 DEPTH = 7  # deepest brace nesting
-AXIS, RULE = 250, 40
-THIN = [40, 40, 34, 24]  # rules get thinner in scripts
+AXIS = 250
+SANS = os.environ.get("TEXFONT") == "sans"
+THIN = [60, 60, 51, 36] if SANS else [40, 40, 34, 24]  # rules get thinner in scripts
+RULE = THIN[0]
 D, T, SC, SS = range(4)  # display, text, script, scriptscript
 STY = range(4)
 SCALE = [1, 1, 0.7, 0.5]
@@ -72,9 +76,33 @@ exits = {}  # glyph -> cursive exit (dx, dy)
 fonts = {k: TTFont(f"sources/{v}") for k, v in {
     "math": "newcm/NewCMMath-Regular.otf", "rm": "lm/lmroman10-regular.otf", "rm8": "newcm/NewCM08-Regular.otf",
     "tbf": "newcm/NewCM10-Bold.otf", "tit": "newcm/NewCM10-Italic.otf", "tt": "newcm/NewCMMono10-Regular.otf",
-    "sf": "newcm/NewCMSans10-Regular.otf", "sc": "lm/lmromancaps10-regular.otf"}.items()}
+    "sf": "newcm/NewCMSans10-Regular.otf", "sc": "lm/lmromancaps10-regular.otf",
+    **({"math": "newcm/NewCMSansMath-Regular.otf", "rm": "newcm/NewCMSans10-Regular.otf", "rm8": "newcm/NewCMSans08-Regular.otf",
+        "tbf": "newcm/NewCMSans10-Bold.otf", "tit": "newcm/NewCMSans10-Oblique.otf", "sc": "newcm/NewCMSans10-Regular.otf"} if SANS else {})}.items()}
 cmaps = {k: f.getBestCmap() for k, f in fonts.items()}
 gsets = {k: f.getGlyphSet() for k, f in fonts.items()}
+if SANS:  # its small caps are a feature, not a font of their own
+    _t = fonts["sc"]["GSUB"].table
+    _smcp = {i for r in _t.FeatureList.FeatureRecord if r.FeatureTag == "smcp" for i in r.Feature.LookupListIndex}
+    small = {a: b for i in _smcp for st in _t.LookupList.Lookup[i].SubTable for a, b in getattr(getattr(st, "ExtSubTable", st), "mapping", {}).items()}
+    cmaps["sc"] = {c: small.get(g, g) for c, g in cmaps["sc"].items()}
+
+
+def text_kerns(k):
+    """The kerning between printable ASCII characters in a source font, as {(a, b): units}."""
+    font = hb.Font(hb.Face(hb.Blob.from_file_path(fonts[k].reader.file.name)))
+    chars = [chr(c) for c in range(0x21, 0x7F)]
+
+    def width(s):
+        b = hb.Buffer()
+        b.add_str(s)
+        b.guess_segment_properties()
+        hb.shape(font, b, {"liga": False, "calt": False})
+        return sum(p.x_advance for p in b.glyph_positions)
+    solo = {c: width(c) for c in chars}
+    return {(ord(a), ord(b)): n for a, b in itertools.product(chars, chars) if (n := width(a + b) - solo[a] - solo[b])}
+
+
 MATH = fonts["math"]["MATH"].table
 _ic = MATH.MathGlyphInfo.MathItalicsCorrectionInfo
 italic = {g: v.Value for g, v in zip(_ic.Coverage.glyphs, _ic.ItalicsCorrection)}
@@ -94,6 +122,14 @@ def bounds(font, g):
     p = BoundsPen(gsets[font])
     gsets[font][g].draw(p)
     return p.bounds or (0, 0, 0, 0)
+
+
+@functools.cache
+def clockwise(font, g):
+    """Many glyphs of the sans fonts are, and would cancel out where they overlap the others."""
+    p = AreaPen()
+    gsets[font][g].draw(p)
+    return SANS and p.value < 0
 
 
 def draw(name, parts, adv):
@@ -219,6 +255,8 @@ def sized(g, z):
 
 CM = json.load(open("src/cm.json"))
 KERN = {k: {(int(a, 16), int(b, 16)): v for a, b, v in ks} for k, ks in CM["kerns"].items()}
+if SANS:
+    KERN = {k: text_kerns(k) if k in ("rm", "tbf", "tit") else {} for k in KERN}
 ELSE = {0x2216: 0x5C, 0x210F: 0x127, 0x27C2: 0x22A5, 0x2223: 0x7C, 0x2225: 0x2016, 0x27E6: 0x5B, 0x27E7: 0x5D}
 BUILT = {**dict.fromkeys(map(ord, "≠≅≐"), (778, 716, 215)), ord("∉"): (667, 716, 215), **dict.fromkeys(map(ord, "⟶⟵⟹⟸⟼"), (1611, 511, 11)), **dict.fromkeys(map(ord, "⟷⟺"), (1833, 511, 11)),
          **dict.fromkeys(map(ord, "↪↩"), (1111, 511, 11)), ord("⊧"): (889, 750, 250), ord("⋮"): (278, 900, 0), ord("⋱"): (1167, 820, 0)}
@@ -266,6 +304,8 @@ def metric(f, g, z):
         pf, cp = plain(f, ELSE.get(cp, cp))
     cp = f"{cp:04X}"
     cm = CM["chars"].get(pf, {}).get(cp) or (CM["chars"]["rm"].get(cp) if f == "math" else None)
+    if SANS:  # the widths are of the serif Computer Modern
+        cm = None
     if cp == "0020":
         cm, w = None, (1000 / 3, 269, 226)[z] if pf == "rm" else w
     b = bounds(*out)
@@ -379,7 +419,8 @@ for a, (U, L, N) in {"bf": (0x1D400, 0x1D41A, 0x1D7CE), "bb": (0x1D538, 0x1D552,
                 g += ".alt"
             if g:
                 ALPH[a][c] = f"{a}{ord(c):02X}"
-                token(ALPH[a][c], "o", [("math", g)])
+                # the sans math font has serif letters here
+                token(ALPH[a][c], "o", [("sf", cmaps["sf"][ord(c)]) if SANS and a == "sf" else ("math", g)])
 for name, (ch, _) in S.SYMBOLS.items():  # bold greek
     cp = ord(ch)
     b = cp + 0x3A if 0x1D6E2 <= cp <= 0x1D71B else cp - 0x391 + 0x1D6A8 if 0x391 <= cp <= 0x3A9 else None
@@ -474,6 +515,12 @@ DMIN = [2, 2, 1, 0]
 KINDS = {}  # delimiter char -> kind name
 dwidth = {}
 assembly = {g: c.GlyphAssembly.PartRecords for g, c in zip(_v.VertGlyphCoverage.glyphs, _v.VertGlyphConstruction) if c.GlyphAssembly}
+
+
+for _p in itertools.chain(*assembly.values()):  # New Computer Modern's sans floor brackets have these as negative numbers
+    for _n in ("StartConnectorLength", "EndConnectorLength", "FullAdvance"):
+        if getattr(_p, _n) > 0x7FFF:
+            setattr(_p, _n, 0x10000 - getattr(_p, _n))
 
 
 def pieced(g, tot):
@@ -2310,24 +2357,9 @@ def gpos(font):
     att = {g: (anchor(0, 0), anchor(*MOVE[g])) for g in PIECES}
     cur.SubTable = [ob.buildCursivePosSubtable(att, ids)]
     cur.SubTableCount = 1
-    # kerning for running text, read back from the source font
-    src = "rm"
-    face = hb.Face(hb.Blob.from_file_path("sources/lm/lmroman10-regular.otf"))
-    font = hb.Font(face)
-    chars = [chr(c) for c in TEXT if c < 0x7F and chr(c) not in "\\{}$^_"]
-    pairs = {}
-
-    def width(s):
-        b = hb.Buffer()
-        b.add_str(s)
-        b.guess_segment_properties()
-        hb.shape(font, b, {"liga": False, "calt": False})
-        return sum(p.x_advance for p in b.glyph_positions)
-    solo = {c: width(c) for c in chars}
-    for a, b in itertools.product(chars, chars):
-        k = width(a + b) - solo[a] - solo[b]
-        if k:
-            pairs[t(a), t(b)] = (ob.buildValue({"XAdvance": k}), None)
+    # kerning for running text
+    chars = {c for c in TEXT if c < 0x7F and chr(c) not in "\\{}$^_"}
+    pairs = {(t(chr(a)), t(chr(b))): (ob.buildValue({"XAdvance": k}), None) for (a, b), k in text_kerns("rm").items() if a in chars and b in chars}
     kl = ot.Lookup()
     kl.LookupType, kl.LookupFlag = 2, 0
     kl.SubTable = ob.buildPairPosGlyphs(pairs, ids)
@@ -2522,8 +2554,10 @@ def order_glyphs(e, outline, slots):
     e.order = res
 
 
-def main(out="dist/texfont"):
+def main():
     t0 = time.time()
+    suffix, family, ps = ("-sans", "TexFont Sans", "TexFontSans-Regular") if SANS else ("", "TexFont", "TexFont-Regular")
+    out = f"dist/texfont{suffix}"
     order_glyphs(e, outline, slots)
     ink = outline | {hung[g]: outline[g] for g in PIECES}
     fb = FontBuilder(1000, isTTF=False)
@@ -2539,20 +2573,21 @@ def main(out="dist/texfont"):
                 pen.moveTo((x0, y0)); pen.lineTo((x1, y0)); pen.lineTo((x1, y1)); pen.lineTo((x0, y1)); pen.closePath()
             else:
                 f, src, tr = part
-                gsets[f][src].draw(TransformPen(pen, tr))
+                to = TransformPen(pen, tr)
+                gsets[f][src].draw(ReverseContourPen(to) if clockwise(f, src) else to)
         cs[g] = pen.getCharString()
         metricsH[g] = (w, 0)
-    fb.setupCFF("TexFont-Regular", {"FullName": "TexFont"}, cs, {})
+    fb.setupCFF(ps, {"FullName": family}, cs, {})
     share_outlines(fb.font["CFF "].cff.GlobalSubrs, cs)
     fb.setupHorizontalMetrics(metricsH)
     fb.setupHorizontalHeader(ascent=1050, descent=-550)
-    fb.setupNameTable({"familyName": "TexFont", "styleName": "Regular", "psName": "TexFont-Regular", "fullName": "TexFont",
-                       "uniqueFontIdentifier": "TexFont 2.1", "version": "Version 2.100",
+    fb.setupNameTable({"familyName": family, "styleName": "Regular", "psName": ps, "fullName": family,
+                       "uniqueFontIdentifier": f"{family} 2.1", "version": "Version 2.100",
                        "licenseDescription": "Outlines from New Computer Modern and Latin Modern. This font is released under the GUST Font License.",
                        "licenseInfoURL": "https://tug.org/fonts/licenses/GUST-FONT-LICENSE.txt",
                        "vendorURL": "https://github.com/theblazehen/texfont"})
     fb.setupOS2(sTypoAscender=1050, sTypoDescender=-550, sTypoLineGap=0, usWinAscent=1050, usWinDescent=550,
-                fsSelection=0xC0, fsType=0, version=4, sxHeight=431, sCapHeight=683)
+                fsSelection=0xC0, fsType=0, version=4, **({"sxHeight": 444, "sCapHeight": 694} if SANS else {"sxHeight": 431, "sCapHeight": 683}))
     fb.font["head"].fontRevision = 2.1
     # Without these, Windows takes the font for one without Latin letters, and Word uses Courier New.
     fb.font["OS/2"].recalcCodePageRanges(fb.font)
@@ -2566,14 +2601,13 @@ def main(out="dist/texfont"):
     woff2.brotli.compress = functools.partial(woff2.brotli.compress, lgblock=24)
     fb.font.flavor = "woff2"
     fb.save(out + ".woff2")
-    import os
     # what each glyph is made of, for compare.py
-    json.dump({g: [[p[0], p[1], round(p[2][3], 3), p[2][4], p[2][5], round(p[2][0], 3)] if p[0] != "rect" else ["rect", *p[1:]] for p in ps] for g, ps in outline.items() if ps}, open("dist/glyphs.json", "w"))
+    json.dump({g: [[p[0], p[1], round(p[2][3], 3), p[2][4], p[2][5], round(p[2][0], 3)] if p[0] != "rect" else ["rect", *p[1:]] for p in ps] for g, ps in outline.items() if ps}, open(f"dist/glyphs{suffix}.json", "w"))
     # and what each reused glyph stands for, for shape.py and trace.py
     names = {pad: "pad"} | {h: g for g, h in hung.items()} | {g: f"w_{j}_{v}" for (j, v), g in digit.items()} | {g: f"s_{j}_{v}_{c}" for (j, v, c), g in total.items()} | {g: f"s_4_{v}_{-state}" for (v, state), g in high.items()} | {OVER: "over", EARLY: "early"}
-    json.dump(names, open("dist/pieces.json", "w"))
+    json.dump(names, open(f"dist/pieces{suffix}.json", "w"))
     print({x: os.path.getsize(out + x) for x in (".otf", ".woff2")}, f"{time.time()-t0:.1f}s")
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main()

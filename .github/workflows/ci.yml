@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v3
       - run: mise run test
+      - run: mise run test-sans
       - run: mise run test-shapers
       - run: mise run site
       - uses: actions/upload-artifact@v4
@@ -25,6 +26,8 @@ jobs:
           path: |
             dist/texfont.otf
             dist/texfont.woff2
+            dist/texfont-sans.otf
+            dist/texfont-sans.woff2
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
@@ -55,6 +58,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fonts
-      - run: gh release create "$GITHUB_REF_NAME" texfont.otf texfont.woff2 --repo "$GITHUB_REPOSITORY" --title "TexFont ${GITHUB_REF_NAME#v}" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" texfont.otf texfont.woff2 texfont-sans.otf texfont-sans.woff2 --repo "$GITHUB_REPOSITORY" --title "TexFont ${GITHUB_REF_NAME#v}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

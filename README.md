@@ -18,6 +18,8 @@ Install `texfont.otf`, choose TexFont as the font in your app ([which apps work]
 <textarea>Euler: $e^{i\pi}+1=0$</textarea>
 ```
 
+For slides, `texfont-sans.otf` does the same with sans serif letters. Its name in your app is TexFont Sans.
+
 Leave plenty of line height, because a font can't push lines apart to make room for a tall formula.
 
 | You type | You get |
@@ -76,7 +78,9 @@ You need [mise](https://mise.jdx.dev/), which brings the rest.
 | Command | What it does |
 |---|---|
 | `mise run build` | Builds `dist/texfont.otf` and `dist/texfont.woff2`, in about 3 minutes |
+| `mise run build-sans` | Builds `dist/texfont-sans.otf` and `dist/texfont-sans.woff2` |
 | `mise run test` | Layout, typing and macro tests |
+| `mise run test-sans` | Layout and typing tests for the sans font |
 | `mise run test-shapers` | The same lines through five shapers (needs Rust) |
 | `mise run serve` | Serves the site at http://127.0.0.1:8792/ |
 | `mise run film` | Renders the video above, music included (needs Chromium and ffmpeg) |

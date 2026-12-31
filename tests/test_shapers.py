@@ -1,9 +1,12 @@
 """The same formulas must come out the same from every shaper people have."""
+import os
 import json, random, subprocess, sys, tempfile
+
+SANS = "-sans" * (os.environ.get("TEXFONT") == "sans")
 
 if sys.argv[1:] and sys.argv[1] == "shape":
     import uharfbuzz as hb
-    font = hb.Font(hb.Face(hb.Blob.from_file_path("dist/texfont.otf")))
+    font = hb.Font(hb.Face(hb.Blob.from_file_path(f"dist/texfont{SANS}.otf")))
     out = []
     for s in json.load(open(sys.argv[2])):
         b = hb.Buffer(); b.add_str(s); b.guess_segment_properties(); hb.shape(font, b, {})
@@ -27,7 +30,7 @@ for v in ["0.45.0", "0.52.0", "0.54.0", "0.57.0"]:
     p = subprocess.run(["uv", "run", "-q", "--no-project", "--python", "3.12", "--with", f"uharfbuzz=={v}", "python", "tests/test_shapers.py", "shape", f.name], capture_output=True, text=True)
     name, res_ = json.loads(p.stdout)
     res["HarfBuzz " + name] = res_
-p = subprocess.run(["tests/harfrust/target/release/hr", "dist/texfont.otf"], input="\n".join(texts), capture_output=True, text=True)
+p = subprocess.run(["tests/harfrust/target/release/hr", f"dist/texfont{SANS}.otf"], input="\n".join(texts), capture_output=True, text=True)
 res["HarfRust 0.16.2"] = p.stdout.strip("\n").split("\n")
 ref = res["HarfBuzz " + name]
 bad = 0

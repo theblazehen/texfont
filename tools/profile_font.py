@@ -1,8 +1,11 @@
 """Which lookups take the time? profile_font.py [text]"""
+import os
 import collections, sys, time
 import uharfbuzz as hb
 import build as B
-font = hb.Font(hb.Face(hb.Blob.from_file_path("dist/texfont.otf")))
+
+SANS = "-sans" * (os.environ.get("TEXFONT") == "sans")
+font = hb.Font(hb.Face(hb.Blob.from_file_path(f"dist/texfont{SANS}.otf")))
 s = sys.argv[1] if len(sys.argv) > 1 else r"Let $x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}$ and $\sum_{i=0}^n x_i^2 \le 1$ so that it ends. " * 10
 b = hb.Buffer()
 b.add_str(s)
