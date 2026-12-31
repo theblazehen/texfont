@@ -80,7 +80,7 @@
       .replace(/\\ /g, '\\,')
       .replace(/(\\[A-Za-z]+) +(?=[A-Za-z])/g, '$1{}')
       .replace(/ +/g, '');
-  const WHOLE = /(\$\$.*?\$\$|\$(?:\\.|[^$\\])*\$|\\(?:text\w\w|emph|title|(?:sub)?section)\{[^{}]*\})([^\s\u00A0]*)/g;
+  const WHOLE = /(\$\$.*?\$\$|\$(?:\\.|[^$\\])*\$|\\(?:text\w\w|emph|title|(?:sub)?section)\{[^{}]*\})((?:(?:\\\S|[^\s$])(?:\$(?:\\.|[^$\\])*\$)?)*)/g;
 
   function room(el, text) {
     if (!pen) return;
@@ -110,16 +110,63 @@
     el.style.setProperty('--fit', `${pen.measureText(el.textContent).width / 100}em`);
   }
 
+  // Screen readers would read the source, so they get a hidden copy: math as MathML, commands as plain words.
+  let temmlLoaded;
+  const loadTemml = () => (temmlLoaded ??= new Promise((done) => {
+    const script = document.createElement('script');
+    script.src = 'temml.min.js';
+    script.onload = script.onerror = done;
+    document.head.append(script);
+  }));
+  const LEVELS = { title: 2, h1: 3, h2: 4, h3: 5 };
+  const PIECE = /(\$\$.*?\$\$|\$(?:\\.|[^$\\])*\$)|\\(?:text\w\w|emph|title|(?:sub)?section)\{([^{}]*)\}/g;
+
+  function mathml(math) {
+    const displayMode = math.startsWith('$$');
+    const tex = math.slice(displayMode ? 2 : 1, displayMode ? -2 : -1)
+      .replace(/\\begin\{substack\}(.*?)\\end\{substack\}/g, '\\substack{$1}');
+    const macros = { '\\mathds': '\\mathbb{#1}', '\\mathbbm': '\\mathbb{#1}' };
+    const made = document.createElement('template');
+    try {
+      made.innerHTML = temml.renderToString(tex, { displayMode, macros, throwOnError: true });
+      return made.content;
+    } catch {
+      return math;
+    }
+  }
+
+  function speak(el, text) {
+    const plain = (s) => s.replace(/\\([$%&#_{}])/g, '$1');
+    let at = 0;
+    for (const m of text.matchAll(PIECE)) {
+      el.append(plain(text.slice(at, m.index)), m[1] ? mathml(m[1]) : plain(m[2]));
+      at = m.index + m[0].length;
+    }
+    el.append(plain(text.slice(at)));
+  }
+
   function show(list) {
     blocks = list;
     paper.replaceChildren(
       ...list.map((b) => {
         const d = document.createElement('div');
         d.className = b.kind;
-        let at = 0;
+        if (LEVELS[b.kind]) {
+          d.setAttribute('role', 'heading');
+          d.setAttribute('aria-level', LEVELS[b.kind]);
+        }
+        let at = 0, spoken;
         for (const m of b.text.matchAll(WHOLE)) {
-          d.append(b.text.slice(at, m.index));
+          const gap = b.text.slice(at, m.index);
+          d.append(gap);
+          if (spoken && !gap.trim()) spoken.append(gap);
+          else {
+            spoken = d.appendChild(document.createElement('span'));
+            spoken.className = 'sr-only';
+          }
+          speak(spoken, m[0]);
           const s = d.appendChild(document.createElement('span'));
+          s.setAttribute('aria-hidden', 'true');
           s.textContent = m[0];
           fit(s);
           at = m.index + m[0].length;
@@ -167,10 +214,20 @@
     }
   });
 
-  // Copied text is the reader's LaTeX, without FULL_SHAPING.
+  // Copied text is the reader's LaTeX, without FULL_SHAPING or what is there for screen readers.
+  function selectedInPaper() {
+    const selection = getSelection();
+    if (selection.isCollapsed || !paper.contains(selection.getRangeAt(0).commonAncestorContainer)) return '';
+    const range = selection.getRangeAt(0), part = range.cloneContents();
+    part.querySelectorAll('.sr-only').forEach((el) => el.remove());
+    const text = range.commonAncestorContainer === paper ? [...part.children].map((d) => d.textContent.trim()).join('\n') : part.textContent;
+    return text.replace(/[ \u00A0]+/g, ' ');
+  }
+
   document.addEventListener('copy', (e) => {
-    const text = document.activeElement === t ? t.value.slice(t.selectionStart, t.selectionEnd) : String(getSelection());
-    if (!text.includes(FULL_SHAPING)) return;
+    const fromPaper = document.activeElement === t ? '' : selectedInPaper();
+    const text = fromPaper || (document.activeElement === t ? t.value.slice(t.selectionStart, t.selectionEnd) : String(getSelection()));
+    if (!fromPaper && !text.includes(FULL_SHAPING)) return;
     e.clipboardData.setData('text/plain', text.replaceAll(FULL_SHAPING, ''));
     e.preventDefault();
   });
@@ -183,7 +240,7 @@
       const unpacked = await flatten.unpack(new Uint8Array(await f.arrayBuffer()), f.name);
       const { blocks: parsed } = flatten(unpacked);
       if (!parsed.length) throw new Error('there is no LaTeX in it');
-      await ready;
+      await Promise.all([ready, loadTemml()]);
       show(parsed);
       setPaperOpen(true);
     } catch (err) {
